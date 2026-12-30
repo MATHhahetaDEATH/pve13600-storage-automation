@@ -12,6 +12,8 @@
 ## Development rules
 
 - Follow the fnos-developer skill and official documentation.
+- Include all nine lifecycle scripts in every fnOS package. Keep the official default scripts when no custom action is needed.
+- Run an actual fnpack build to verify packaging. Unit tests and the Skill validator do not replace it.
 - Prefer Python standard library and vanilla HTML/CSS/JS.
 - Keep dependencies minimal and explicitly documented.
 - Implement only the currently assigned task.
@@ -27,6 +29,7 @@
 - Do not access production machines over SSH.
 - Do not use sudo or install system-wide dependencies.
 - Do not access real NAS data or production credentials.
+- This repository is intended for public release. Never commit sensitive production information.
 - Never execute actual storage migration during development.
 - Never expose an arbitrary shell-command execution API.
 - Treat migration as a recoverable, authenticated transaction.

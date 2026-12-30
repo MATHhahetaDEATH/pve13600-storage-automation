@@ -9,7 +9,7 @@ esac
 
 for candidate in python3.11 python3; do
   if command -v "$candidate" >/dev/null 2>&1; then
-    exec "$candidate" "${TRIM_APPDEST}/server/lifecycle.py" "$1"
+    exec "$(command -v "$candidate")" "${TRIM_APPDEST}/server/lifecycle.py" "$1"
   fi
 done
 
