@@ -1,7 +1,7 @@
-# PVE Storage Lab — fnOS native Hello World app
+# PVE Storage Lab · fnOS storage simulation
 
-Minimal fnOS native service that serves a static page and a JSON health
-endpoint over a Unix domain socket using the fnOS unified gateway. Uses only
+The fnOS native service serves simulated storage status, migration previews
+and a JSON health endpoint via the unified gateway and a Unix domain socket. Uses only
 the Python 3.11 standard library and vanilla HTML/CSS/JS.
 
 ## Layout
@@ -27,7 +27,7 @@ fnos-app/
 ## Local test (macOS, no fnOS / fnpack / sudo)
 
 ```bash
-python3 fnos-app/tests/test_app.py
+python3 -m unittest discover -s fnos-app/tests -v
 python3 .agents/skills/fnos-developer-skill/scripts/validate_fnos_project.py fnos-app
 ```
 
@@ -52,7 +52,7 @@ fnpack build --directory fnos-app            # signed package (requires a develo
 ## Install / test on a fnOS device
 
 ```bash
-appcenter-cli install-fpk pvestorage-lab-1.0.0.fpk
+appcenter-cli install-fpk pvestorage-lab-1.1.0.fpk
 appcenter-cli list
 appcenter-cli start pvestorage-lab
 ```

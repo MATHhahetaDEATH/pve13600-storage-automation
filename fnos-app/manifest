@@ -1,7 +1,7 @@
 appname=pvestorage-lab
-version=1.0.0
+version=1.1.0
 display_name=PVE Storage Lab
-desc=Minimal fnOS native Hello World test application for PVE13600 Storage Automation.
+desc=Simulated storage status and migration previews for PVE13600 Storage Automation.
 source=thirdparty
 platform=x86
 maintainer=PVE13600 Storage Automation

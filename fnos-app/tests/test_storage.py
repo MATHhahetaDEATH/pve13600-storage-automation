@@ -14,7 +14,8 @@ from storage import (MAX_BYTES, MockStorageBackend, StoragePath, StoragePlanner,
 class PlannerTest(unittest.TestCase):
     targets = (
         StorageTarget("array", "Source", "array-mount"),
-        StorageTarget("active", "Target", "active-mount", accepts_active_seeding=True),
+        StorageTarget("active", "Target", "active-mount"),
+        StorageTarget("cache", "Staging", "cache-mount"),
     )
     source = StoragePath("array", "resources/片名.mkv")
     destination = StoragePath("active", "resources/片名.mkv")
@@ -99,8 +100,26 @@ class PlannerTest(unittest.TestCase):
             self.assertTrue(first["dry_run"])
             self.assertTrue(first["allowed"])
             self.assertEqual(first, second)
+            self.assertEqual(first["source"], {"storage_id": "array", "relative_path": "resources/片名.mkv"})
+            self.assertEqual(first["destination"], {"storage_id": "active", "relative_path": "resources/片名.mkv"})
             self.assertEqual(planner.statuses(), states)
             self.assertEqual({state["storage_id"] for state in states}, {"array", "cache", "active"})
             blocked = planner.preview(self.source, cache, 1, "active_seeding")
             self.assertEqual({reason["code"] for reason in blocked["blockers"]},
                              {"read_only", "destination_policy"})
+
+    def test_writable_cache_is_only_allowed_for_manual_relocation(self):
+        cache = StoragePath("cache", "resources/example")
+        observed_cache = replace(self.array, mount_identity="cache-mount")
+        planner = self.planner(cache=observed_cache)
+        automated = planner.preview(cache, self.destination, 1, "active_seeding")
+        self.assertFalse(automated["allowed"])
+        self.assertEqual(automated["blockers"], [
+            {"role": "source", "storage_id": "cache", "code": "source_policy"}
+        ])
+        self.assertTrue(planner.preview(cache, self.destination, 1, "relocation")["allowed"])
+        self.assertTrue(planner.preview(self.source, cache, 1, "relocation")["allowed"])
+        offline = self.planner(cache=replace(observed_cache, online=False))
+        blocked = offline.preview(cache, self.destination, 1, "active_seeding")
+        self.assertEqual({reason["code"] for reason in blocked["blockers"]},
+                         {"offline", "source_policy"})

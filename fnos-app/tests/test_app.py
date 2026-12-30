@@ -7,8 +7,11 @@ HTTP response, health JSON, static serving, path-traversal rejection, graceful
 process shutdown, and the cmd/main lifecycle (start/status/repeat/stop).
 """
 
+import http.client
 import json
 import os
+import queue
+import select
 import shutil
 import signal
 import socket
@@ -31,7 +34,7 @@ CMD_MAIN = REPO / "cmd" / "main"
 APP_NAME = "pvestorage-lab"
 sys.path.insert(0, str(SERVER.parent))
 import lifecycle
-from main import HEALTH_MAX_BYTES, health_check
+from main import HEALTH_MAX_BYTES, Handler, UnixHTTPServer, health_check
 from socket_state import clean_recorded_socket, socket_identity, stage_identity, write_record
 
 
@@ -120,7 +123,8 @@ class ServerTest(unittest.TestCase):
         payload = json.loads(body.decode("utf-8"))
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(payload["app"], APP_NAME)
-        self.assertTrue(payload["version"])
+        self.assertEqual(payload["version"], "1.1.0")
+        self.assertIn("version=" + payload["version"], (REPO / "manifest").read_text().splitlines())
 
     def test_health_does_not_leak_host_info(self):
         _, _, body = http_request(self.socket_path, "/healthz")
@@ -209,6 +213,8 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(plan["mode"], "SIMULATION")
         self.assertTrue(plan["dry_run"])
         self.assertTrue(plan["allowed"])
+        self.assertEqual(plan["source"], request["source"])
+        self.assertEqual(plan["destination"], request["destination"])
 
         request["required_bytes"] = 1 << 50
         code, _, body = self._storage_preview(json.dumps(request).encode())
@@ -229,6 +235,95 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(code, 405)
         self.assertEqual(headers["allow"], "POST")
         self.assertEqual(http_request(self.socket_path, "/api/storage/execute", "POST")[0], 404)
+
+
+class HTTPResourceLimitTest(unittest.TestCase):
+    def setUp(self):
+        started = self.started = queue.Queue()
+
+        class LimitedHandler(Handler):
+            timeout = 0.5
+            header_timeout = 0.85
+
+            def setup(self):
+                super().setup()
+                started.put(None)
+
+        class LimitedServer(UnixHTTPServer):
+            max_connections = 2
+
+        tmp = self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))
+        self.endpoint = str(Path(tmp) / "test.sock")
+        server = self.enterContext(LimitedServer(self.endpoint, LimitedHandler))
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02},
+                                  daemon=True)
+        worker.start()
+        self.addCleanup(worker.join, 2)
+        self.addCleanup(server.shutdown)
+
+    def _connect(self):
+        conn = self.enterContext(socket.socket(socket.AF_UNIX))
+        conn.settimeout(3)
+        conn.connect(self.endpoint)
+        return conn
+
+    def _assert_closed(self, conn):
+        try:
+            self.assertEqual(conn.recv(1), b"")
+        except ConnectionResetError:
+            pass
+
+    def test_saturation_recovers_after_abandoned_request(self):
+        first, second = self._connect(), self._connect()
+        self.started.get(timeout=1)
+        self.started.get(timeout=1)
+        first.sendall(b"GET /healthz HTTP/1.1\r\nHost:")
+        rejected = self._connect()
+        self._assert_closed(rejected)
+        self.assertTrue(self.started.empty())
+        first.close()
+        second.close()
+
+        deadline = time.monotonic() + 1
+        while not health_check(self.endpoint, timeout=0.2):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+
+    def test_idle_keep_alive_expires_after_normal_health_response(self):
+        conn = self._connect()
+        conn.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        with http.client.HTTPResponse(conn) as response:
+            response.begin()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(json.loads(response.read())["status"], "ok")
+        self._assert_closed(conn)
+        self.assertTrue(health_check(self.endpoint))
+
+    def test_total_header_deadline_expires_during_regular_progress(self):
+        conn = self._connect()
+        conn.sendall(b"GET /healthz HTTP/1.1\r\nHost: ")
+        started = time.monotonic()
+        while not select.select([conn], [], [], 0.1)[0]:
+            self.assertLess(time.monotonic() - started, 1.5)
+            conn.sendall(b"x")
+        self._assert_closed(conn)
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertTrue(health_check(self.endpoint))
+
+    def test_post_body_has_its_own_total_deadline(self):
+        conn = self._connect()
+        conn.sendall(b"POST /api/storage/preview HTTP/1.1\r\nHost: localhost\r\n"
+                     b"Content-Type: application/json\r\nContent-Length: 100\r\n\r\n")
+        started = time.monotonic()
+        while not select.select([conn], [], [], 0.12)[0]:
+            self.assertLess(time.monotonic() - started, 2.8)
+            conn.sendall(b"x")
+        with http.client.HTTPResponse(conn) as response:
+            response.begin()
+            self.assertEqual(response.status, 408)
+            response.read()
+        self.assertGreaterEqual(time.monotonic() - started, 1.8)
+        self.assertTrue(health_check(self.endpoint))
 
 
 class StopTest(unittest.TestCase):
@@ -284,7 +379,7 @@ class LifecycleScriptTest(unittest.TestCase):
         self.env["TRIM_PKGVAR"] = str(self.pkgvar)
         self.env["TRIM_TEMP_LOGFILE"] = str(base / "last_error.log")
         self.env["TRIM_APPNAME"] = APP_NAME
-        self.env["TRIM_APPVER"] = "1.0.0"
+        self.env["TRIM_APPVER"] = "1.1.0"
 
         self.addCleanup(self.tmpdir.cleanup)
         self.children = {}
@@ -578,7 +673,7 @@ class HealthLimitsTest(unittest.TestCase):
         self.assertLess(elapsed, 0.65)
 
     def test_health_rejects_oversized_body_even_with_valid_json(self):
-        body = json.dumps({"app": APP_NAME, "version": "1.0.0", "status": "ok",
+        body = json.dumps({"app": APP_NAME, "version": "1.1.0", "status": "ok",
                            "padding": "x" * HEALTH_MAX_BYTES}).encode()
         result, _ = self._probe([b"HTTP/1.1 200 OK\r\n\r\n" + body], 0, 2)
         self.assertFalse(result)

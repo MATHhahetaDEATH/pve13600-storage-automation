@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Minimal fnOS native service for PVE Storage Lab.
 
-Serves a static Hello World page and a JSON health endpoint over a Unix
-domain socket, using the fnOS unified gateway model. Standard library only.
+Serves the storage simulation and JSON health endpoint over a Unix domain
+socket, using the fnOS unified gateway model. Standard library only.
 
 Target runtime: Python 3.11.
 """
 
 import argparse
+import io
 import json
 import math
 import os
@@ -16,6 +17,7 @@ import signal
 import socket
 import sys
 import tempfile
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -26,7 +28,7 @@ from storage import simulation_planner
 from storage_api import MAX_REQUEST_BYTES, MODE, PREVIEW_PATH, STATUS_PATH, preview_from_json
 
 APP_NAME = os.environ.get("TRIM_APPNAME", "pvestorage-lab")
-APP_VERSION = os.environ.get("TRIM_APPVER", "1.0.0")
+APP_VERSION = os.environ.get("TRIM_APPVER", "1.1.0")
 GATEWAY_PREFIX = "/app/" + APP_NAME
 
 CONTENT_TYPES = {
@@ -49,16 +51,93 @@ CONTENT_TYPES = {
 class UnixHTTPServer(ThreadingHTTPServer):
     address_family = socket.AF_UNIX
     daemon_threads = True
+    max_connections = 16
+    request_queue_size = max_connections
+
+    def __init__(self, *args, **kwargs):
+        self._slots = threading.BoundedSemaphore(self.max_connections)
+        super().__init__(*args, **kwargs)
 
     def server_bind(self):
         self.socket.bind(self.server_address)
         self.server_name = "localhost"
         self.server_port = 0
 
+    def process_request(self, request, client_address):
+        # Refuse excess sockets without waiting or adding work in the accept loop.
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
+class HeaderReader(io.BufferedReader):
+    """Keep the stdlib HTTP parser with a total deadline on its line reads."""
+
+    def __init__(self, stream, connection, idle_timeout):
+        super().__init__(stream)
+        self.connection = connection
+        self.idle_timeout = idle_timeout
+        self.deadline = None
+
+    def readline(self, size=-1):
+        if self.deadline is None:
+            return super().readline(size)
+
+        line = bytearray()
+        while size < 0 or len(line) < size:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("HTTP request headers timed out")
+            self.connection.settimeout(min(self.idle_timeout, remaining))
+            pending = self.peek()
+            if not pending:
+                break
+            end = len(pending) if size < 0 else min(len(pending), size - len(line))
+            newline = pending.find(b"\n", 0, end)
+            line.extend(self.read(end if newline < 0 else newline + 1))
+            if newline >= 0:
+                break
+        return bytes(line)
+
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "PVEStorageLab/1.0"
+    server_version = "PVEStorageLab/1.1"
+    rbufsize = 0
+    timeout = 3.0
+    header_timeout = 5.0
+
+    def setup(self):
+        super().setup()
+        self.rfile = HeaderReader(self.rfile, self.connection, self.timeout)
+
+    def handle_one_request(self):
+        self.rfile.deadline = time.monotonic() + self.header_timeout
+        try:
+            super().handle_one_request()
+        except ConnectionError:
+            self.close_connection = True
+        finally:
+            self.rfile.deadline = None
+            self.connection.settimeout(self.timeout)
+
+    def parse_request(self):
+        try:
+            return super().parse_request()
+        finally:
+            self.rfile.deadline = None
+            self.connection.settimeout(self.timeout)
 
     def version_string(self):
         # Do not expose the underlying Python version in the Server header.

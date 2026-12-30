@@ -13,6 +13,7 @@ const blockedBy = {
   unknown_status: "Status unknown",
   invalid_capacity: "Invalid capacity",
   insufficient_space: "Insufficient free space",
+  source_policy: "Source is unavailable for active seeding",
   destination_policy: "Target is unavailable for active seeding"
 };
 const bytes = new Intl.NumberFormat();
@@ -96,7 +97,9 @@ previewForm.addEventListener("submit", async event => {
         purpose: values.get("purpose")
       })
     });
-    const summary = plan.source + " → " + plan.destination + " · " + capacity(plan.required_bytes);
+    const source = plan.source.storage_id + " / " + plan.source.relative_path;
+    const destination = plan.destination.storage_id + " / " + plan.destination.relative_path;
+    const summary = source + " → " + destination + " · " + capacity(plan.required_bytes);
     previewResult.textContent = plan.allowed
       ? summary + " · Feasible in simulation."
       : summary + " · Blocked: " + plan.blockers.map(item =>

@@ -1,12 +1,13 @@
 """Logical storage observations and dry-run planning. No physical operations."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Protocol
 import unicodedata
 
 # Preserve exact round trips through browser JSON numbers.
 MAX_BYTES = (1 << 53) - 1
 GIB = 1 << 30
+ACTIVE_SEEDING_ROUTE = {"source": "array", "destination": "active"}
 
 
 @dataclass(frozen=True)
@@ -15,7 +16,6 @@ class StorageTarget:
     purpose: str
     expected_mount_identity: str
     allowed_roots: tuple[str, ...] = ("resources",)
-    accepts_active_seeding: bool = False
 
 
 @dataclass(frozen=True)
@@ -127,11 +127,10 @@ class StoragePlanner:
         for target, role in ((src, "source"), (dst, "destination")):
             status = self._backend.status(target.storage_id)
             codes = status.blockers(target)
-            if role == "destination":
-                if purpose == "active_seeding" and not target.accepts_active_seeding:
-                    codes.append("destination_policy")
-                if not codes and status.free_bytes < required_bytes:
-                    codes.append("insufficient_space")
+            if purpose == "active_seeding" and target.storage_id != ACTIVE_SEEDING_ROUTE[role]:
+                codes.append(f"{role}_policy")
+            if role == "destination" and not codes and status.free_bytes < required_bytes:
+                codes.append("insufficient_space")
             blockers.extend({"role": role, "storage_id": target.storage_id, "code": code}
                             for code in codes)
 
@@ -141,8 +140,8 @@ class StoragePlanner:
             "dry_run": True,
             "required_bytes": required_bytes,
             "purpose": purpose,
-            "source": src.storage_id,
-            "destination": dst.storage_id,
+            "source": asdict(source),
+            "destination": asdict(destination),
         }
 
 
@@ -150,8 +149,7 @@ def simulation_planner() -> StoragePlanner:
     targets = (
         StorageTarget("array", "Default downloads, general media and user data", "mock-array"),
         StorageTarget("cache", "Fast staging for general data", "mock-cache"),
-        StorageTarget("active", "Active seeding, backups and recording material", "mock-active",
-                      accepts_active_seeding=True),
+        StorageTarget("active", "Active seeding, backups and recording material", "mock-active"),
     )
     observations = {
         "array": StorageStatus(True, True, "mock-array", False, False, 24_000 * GIB, 8_000 * GIB),
