@@ -36,16 +36,18 @@ from socket_state import clean_recorded_socket, socket_identity, stage_identity,
 
 
 
-def http_request(socket_path, target, method="GET"):
+def http_request(socket_path, target, method="GET", *, headers=None, body=b""):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(5.0)
         sock.connect(str(socket_path))
         request = (
             "%s %s HTTP/1.1\r\n" % (method, target)
             + "Host: localhost\r\n"
-            + "Connection: close\r\n\r\n"
+            + "Connection: close\r\n"
+            + "".join("%s: %s\r\n" % pair for pair in (headers or {}).items())
+            + "\r\n"
         ).encode("ascii")
-        sock.sendall(request)
+        sock.sendall(request + body)
         data = b""
         while True:
             chunk = sock.recv(65536)
@@ -169,6 +171,64 @@ class ServerTest(unittest.TestCase):
         code, _, body = http_request(self.socket_path, "/healthz", method="HEAD")
         self.assertEqual(code, 200)
         self.assertEqual(body, b"")
+
+    def test_storage_page_and_status_use_existing_gateway(self):
+        prefix = "/app/" + APP_NAME
+        code, _, page = http_request(self.socket_path, prefix + "/storage.html")
+        self.assertEqual(code, 200)
+        self.assertIn(b"SIMULATION", page)
+        self.assertIn(b"storage.js", page)
+        self.assertEqual(http_request(self.socket_path, prefix + "/storage.js")[0], 200)
+        code, headers, body = http_request(self.socket_path, prefix + "/api/storage/status")
+        self.assertEqual(code, 200)
+        self.assertEqual(headers["cache-control"], "no-store")
+        status = json.loads(body)
+        self.assertEqual(status["mode"], "SIMULATION")
+        self.assertEqual([target["storage_id"] for target in status["targets"]],
+                         ["array", "cache", "active"])
+        self.assertTrue(status["targets"][1]["read_only"])
+
+    def _storage_preview(self, data, **headers):
+        return http_request(
+            self.socket_path, "/app/" + APP_NAME + "/api/storage/preview", "POST",
+            headers={"Content-Type": "application/json", "Content-Length": str(len(data)), **headers},
+            body=data,
+        )
+
+    def test_storage_preview_http_success_blocked_and_repeated(self):
+        request = {
+            "source": {"storage_id": "array", "relative_path": "resources/sample.mkv"},
+            "destination": {"storage_id": "active", "relative_path": "resources/sample.mkv"},
+            "required_bytes": 1024,
+            "purpose": "active_seeding",
+        }
+        code, _, body = self._storage_preview(json.dumps(request).encode())
+        self.assertEqual(code, 200)
+        self.assertEqual(body, self._storage_preview(json.dumps(request).encode())[2])
+        plan = json.loads(body)
+        self.assertEqual(plan["mode"], "SIMULATION")
+        self.assertTrue(plan["dry_run"])
+        self.assertTrue(plan["allowed"])
+
+        request["required_bytes"] = 1 << 50
+        code, _, body = self._storage_preview(json.dumps(request).encode())
+        self.assertEqual(code, 200)
+        self.assertFalse(json.loads(body)["allowed"])
+        self.assertEqual(json.loads(body)["blockers"][0]["code"], "insufficient_space")
+
+        request["source"]["relative_path"] = "resources/../sample.mkv"
+        self.assertEqual(self._storage_preview(json.dumps(request).encode())[0], 400)
+
+    def test_storage_preview_rejects_invalid_http_requests(self):
+        for body in (b"{", b'{"source":1,"source":2}', b'{"execute":true}'):
+            self.assertEqual(self._storage_preview(body)[0], 400)
+        self.assertEqual(self._storage_preview(b"", **{"Content-Length": "4097"})[0], 413)
+        self.assertEqual(self._storage_preview(b"{}", **{"Content-Type": "text/plain"})[0], 415)
+        self.assertEqual(self._storage_preview(b"{}", **{"Transfer-Encoding": "chunked"})[0], 400)
+        code, headers, _ = http_request(self.socket_path, "/api/storage/preview")
+        self.assertEqual(code, 405)
+        self.assertEqual(headers["allow"], "POST")
+        self.assertEqual(http_request(self.socket_path, "/api/storage/execute", "POST")[0], 404)
 
 
 class StopTest(unittest.TestCase):

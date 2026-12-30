@@ -22,6 +22,8 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from socket_state import remove_inactive_socket, remove_stage, socket_identity, stage_identity, write_record
+from storage import simulation_planner
+from storage_api import MAX_REQUEST_BYTES, MODE, PREVIEW_PATH, STATUS_PATH, preview_from_json
 
 APP_NAME = os.environ.get("TRIM_APPNAME", "pvestorage-lab")
 APP_VERSION = os.environ.get("TRIM_APPVER", "1.0.0")
@@ -73,6 +75,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self._route()
 
+    def do_POST(self):
+        self.close_connection = True
+        self._route()
+
     def _route(self):
         path, delimiter, query = self.path.partition("?")
         if (not path.startswith("/") or "#" in self.path
@@ -89,13 +95,19 @@ class Handler(BaseHTTPRequestHandler):
             self._send_error(400)
             return
 
+        normalized = self._strip_gateway_prefix(target)
+        if normalized in (STATUS_PATH, PREVIEW_PATH):
+            self._storage_route(normalized)
+            return
+        if self.command == "POST":
+            self._send_error(404)
+            return
+
         # Keep relative asset URLs stable regardless of trailing slash by
         # redirecting the bare gateway path to its trailing-slash form.
         if target == GATEWAY_PREFIX:
             self._send_redirect(GATEWAY_PREFIX + "/" + delimiter + query)
             return
-
-        normalized = self._strip_gateway_prefix(target)
 
         if normalized == "/healthz":
             self._send_json(200, {
@@ -108,6 +120,62 @@ class Handler(BaseHTTPRequestHandler):
         if normalized in ("/", ""):
             normalized = "/index.html"
         self._serve_static(normalized)
+
+    def _storage_route(self, path):
+        if path == STATUS_PATH and self.command in ("GET", "HEAD"):
+            self._send_json(200, {"mode": MODE, "targets": self.server.storage.statuses()})
+            return
+        if path == PREVIEW_PATH and self.command == "POST":
+            self._storage_preview()
+            return
+        allowed = "GET, HEAD" if path == STATUS_PATH else "POST"
+        self._send_json(405, {"mode": MODE, "error": "Method not allowed."}, allow=allowed)
+
+    def _storage_preview(self):
+        lengths = self.headers.get_all("Content-Length", [])
+        if (self.headers.get("Transfer-Encoding") is not None or len(lengths) != 1
+                or not re.fullmatch(r"[0-9]{1,10}", lengths[0])):
+            self._send_json(400, {"mode": MODE, "error": "A single Content-Length is required."})
+            return
+        size = int(lengths[0])
+        if size > MAX_REQUEST_BYTES:
+            self._send_json(413, {"mode": MODE, "error": "Request body is too large."})
+            return
+        if self.headers.get_content_type() != "application/json":
+            self._send_json(415, {"mode": MODE, "error": "Expected application/json."})
+            return
+        try:
+            body = self._read_preview_body(size)
+        except TimeoutError:
+            self._send_json(408, {"mode": MODE, "error": "Request body timed out."})
+            return
+        except (OSError, EOFError):
+            self._send_json(400, {"mode": MODE, "error": "Incomplete request body."})
+            return
+        try:
+            plan = preview_from_json(self.server.storage, body)
+        except ValueError as exc:
+            self._send_json(400, {"mode": MODE, "error": str(exc)})
+            return
+        self._send_json(200, plan)
+
+    def _read_preview_body(self, size):
+        deadline = time.monotonic() + 2.0
+        body = bytearray()
+        previous_timeout = self.connection.gettimeout()
+        try:
+            while len(body) < size:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                self.connection.settimeout(remaining)
+                chunk = self.rfile.read1(size - len(body))
+                if not chunk:
+                    raise EOFError
+                body.extend(chunk)
+        finally:
+            self.connection.settimeout(previous_timeout)
+        return body
 
     def _strip_gateway_prefix(self, path):
         if path.startswith(GATEWAY_PREFIX + "/"):
@@ -133,12 +201,16 @@ class Handler(BaseHTTPRequestHandler):
         self._send_file(candidate, ctype)
 
     # -- response helpers ------------------------------------------------
-    def _send_json(self, status, payload):
+    def _send_json(self, status, payload, *, allow=None):
         body = json.dumps(payload, sort_keys=True).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if allow is not None:
+            self.send_header("Allow", allow)
+        if self.command == "POST":
+            self.send_header("Connection", "close")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -236,6 +308,7 @@ def serve(socket_path, www_root, socket_record=None):
     # Publish only after recording the inode. link() never replaces another node.
     server = UnixHTTPServer("socket", Handler, bind_and_activate=False)
     server.www_root = www_root
+    server.storage = simulation_planner()
     server.timeout = 0.25
     stage = None
     directory = None

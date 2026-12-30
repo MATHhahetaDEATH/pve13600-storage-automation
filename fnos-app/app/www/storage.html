@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Storage management · PVE Storage Lab</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="card storage-page">
+    <a href="./">PVE Storage Lab</a>
+    <h1>Storage management</h1>
+    <p class="subtitle">SIMULATION · Sample data and dry-run previews</p>
+    <section aria-labelledby="targets-heading">
+      <h2 id="targets-heading">Storage targets</h2>
+      <p id="storage-status" role="status">Loading targets…</p>
+      <div class="storage-grid" id="storage-targets"></div>
+    </section>
+    <section aria-labelledby="preview-heading">
+      <h2 id="preview-heading">Migration preview</h2>
+      <form id="storage-preview" class="storage-grid">
+        <label>Source
+          <select name="source"><option>array</option><option>cache</option><option>active</option></select>
+        </label>
+        <label>Destination
+          <select name="destination"><option>array</option><option>cache</option><option selected>active</option></select>
+        </label>
+        <label>Source sample path
+          <input name="source_path" value="resources/sample.mkv" maxlength="1024" required>
+        </label>
+        <label>Destination sample path
+          <input name="destination_path" value="resources/sample.mkv" maxlength="1024" required>
+        </label>
+        <label>Required bytes
+          <input name="required_bytes" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="16" value="1073741824" required>
+        </label>
+        <label>Purpose
+          <select name="purpose"><option value="relocation">General relocation</option><option value="active_seeding">Active seeding</option></select>
+        </label>
+        <button type="submit">Preview migration</button>
+      </form>
+      <p id="preview-result" role="status"></p>
+    </section>
+  </main>
+  <script src="storage.js"></script>
+</body>
+</html>
