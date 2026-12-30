@@ -1,0 +1,14 @@
+{
+  ".url": {
+    "pvestorage-lab.main": {
+      "title": "PVE Storage Lab",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/pvestorage-lab",
+      "gatewaySocket": "app.sock",
+      "url": "/app/pvestorage-lab",
+      "allUsers": true
+    }
+  }
+}

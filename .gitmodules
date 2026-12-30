@@ -1,0 +1,3 @@
+[submodule ".agents/skills/fnos-developer-skill"]
+	path = .agents/skills/fnos-developer-skill
+	url = https://github.com/FNOSP/fnos-developer-skill.git

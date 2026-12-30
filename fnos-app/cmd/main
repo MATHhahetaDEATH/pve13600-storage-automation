@@ -1,0 +1,21 @@
+#!/bin/bash
+# fnOS invokes this entry point for start, stop and status.
+set -u
+
+case "${1:-}" in
+  start|stop|status) ;;
+  *) printf 'usage: %s {start|stop|status}\n' "$0" >&2; exit 1 ;;
+esac
+
+for candidate in python3.11 python3; do
+  if command -v "$candidate" >/dev/null 2>&1; then
+    exec "$candidate" "${TRIM_APPDEST}/server/lifecycle.py" "$1"
+  fi
+done
+
+message="Python 3 interpreter not found (tried python3.11, python3)."
+if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+  printf '%s\n' "$message" > "$TRIM_TEMP_LOGFILE"
+fi
+printf '%s\n' "$message" >&2
+exit 1
