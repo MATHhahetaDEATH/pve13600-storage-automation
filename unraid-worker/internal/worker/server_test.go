@@ -125,7 +125,12 @@ func startWorker(t *testing.T, config testTLS) string {
 	return "https://" + listener.Addr().String()
 }
 
-func readResponse(t *testing.T, client *http.Client, method, url string, body io.Reader) (int, http.Header, response) {
+type testResponse struct {
+	response
+	Targets []StorageStatus `json:"targets"`
+}
+
+func readResponse(t *testing.T, client *http.Client, method, url string, body io.Reader) (int, http.Header, testResponse) {
 	t.Helper()
 	request, err := http.NewRequest(method, url, body)
 	if err != nil {
@@ -136,7 +141,7 @@ func readResponse(t *testing.T, client *http.Client, method, url string, body io
 		t.Fatal(err)
 	}
 	defer reply.Body.Close()
-	var data response
+	var data testResponse
 	if err := json.NewDecoder(reply.Body).Decode(&data); err != nil {
 		t.Fatal(err)
 	}

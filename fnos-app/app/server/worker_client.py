@@ -7,7 +7,7 @@ import re
 import ssl
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from storage import MAX_BYTES, StorageStatus
 
@@ -44,6 +44,13 @@ class WorkerObservation:
     storage_id: str
     observed_at: datetime
     status: StorageStatus
+
+    def is_fresh(self, now: datetime, *, max_age: timedelta,
+                 future_skew: timedelta = timedelta(0)) -> bool:
+        """Evaluate a caller-supplied observation policy without caching state."""
+        if now.utcoffset() is None or max_age < timedelta(0) or future_skew < timedelta(0):
+            raise ValueError("Freshness requires an aware time and nonnegative limits.")
+        return -future_skew <= now - self.observed_at <= max_age
 
 
 def _unique_object(pairs):

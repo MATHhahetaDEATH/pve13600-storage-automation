@@ -43,11 +43,10 @@ func mockStatus(now time.Time) []StorageStatus {
 }
 
 type response struct {
-	ProtocolVersion string          `json:"protocol_version"`
-	Mode            string          `json:"mode,omitempty"`
-	Status          string          `json:"status,omitempty"`
-	Targets         []StorageStatus `json:"targets,omitempty"`
-	Error           *responseError  `json:"error,omitempty"`
+	ProtocolVersion string         `json:"protocol_version"`
+	Mode            string         `json:"mode,omitempty"`
+	Status          string         `json:"status,omitempty"`
+	Error           *responseError `json:"error,omitempty"`
 }
 
 type responseError struct {
@@ -55,8 +54,22 @@ type responseError struct {
 	Message string `json:"message"`
 }
 
-func writeJSON(w http.ResponseWriter, status int, body response) {
-	body.ProtocolVersion = protocolVersion
+type statusResponse struct {
+	ProtocolVersion string          `json:"protocol_version"`
+	Mode            string          `json:"mode"`
+	Targets         []StorageStatus `json:"targets"`
+	Diagnostics     []Diagnostic    `json:"diagnostics,omitempty"`
+}
+
+func statusPayload(mode string, report ObservationReport) statusResponse {
+	targets := report.Targets
+	if targets == nil {
+		targets = []StorageStatus{}
+	}
+	return statusResponse{protocolVersion, mode, targets, report.Diagnostics}
+}
+
+func writeJSON(w http.ResponseWriter, status int, body any) {
 	// All response fields come from typed, local values.
 	data, err := json.Marshal(body)
 	if err != nil {
@@ -72,7 +85,7 @@ func writeJSON(w http.ResponseWriter, status int, body response) {
 
 func reject(w http.ResponseWriter, status int, code, message string) {
 	w.Header().Set("Connection", "close")
-	writeJSON(w, status, response{Error: &responseError{Code: code, Message: message}})
+	writeJSON(w, status, response{ProtocolVersion: protocolVersion, Error: &responseError{Code: code, Message: message}})
 }
 
 func handle(w http.ResponseWriter, r *http.Request) {
@@ -93,8 +106,8 @@ func handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if path == "/v1/health" {
-		writeJSON(w, http.StatusOK, response{Mode: mode, Status: "ok"})
+		writeJSON(w, http.StatusOK, response{ProtocolVersion: protocolVersion, Mode: mode, Status: "ok"})
 		return
 	}
-	writeJSON(w, http.StatusOK, response{Mode: mode, Targets: mockStatus(time.Now())})
+	writeJSON(w, http.StatusOK, statusPayload(mode, MockObserver{}.Observe(r.Context())))
 }

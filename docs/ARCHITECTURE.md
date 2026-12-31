@@ -57,3 +57,7 @@ qBittorrent 生成原始种子与资源，FPK 管理资源与存储位置。用�
 mock 不读写生产存储，不访问网络，无实际执行或 shell 接口。现有模式为 0666 的 Unix Socket 无法提供业务鉴权。真实控制上线前需要独立安全审查，明确网关身份信任、直连隔离、调用权限和 Worker 验证，并确认阵列退出维护与数据保护阶段。
 
 本地运行 `python3 -m unittest discover -s fnos-app/tests -v` 和 Skill validator。安装或升级验证需在隔离 fnOS 测试设备上构建 `fnpack build --directory fnos-app --nosign` 调试包，并通过应用中心验证现有入口和模拟页面。
+
+## Unraid 只读诊断阶段
+
+Worker 的 LinuxObserver 仅由显式 `-observe-once -config <私有配置>` 启用。它核对指定阵列槽位和真实挂载，在已确认的挂载上读取文件系统统计。独立 Cache 和 Active 各自观测。Array 合计仅包含配置中的数据盘。诊断结果使用 `mode: "observation"`，HTTPS Worker 和 FPK 仍各自使用模拟观测。私有配置和连接生产环境前的核实项见 [Storage Worker 协议](STORAGE-PROTOCOL.md)。

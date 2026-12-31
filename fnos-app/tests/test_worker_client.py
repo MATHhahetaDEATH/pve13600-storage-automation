@@ -6,6 +6,7 @@ import json
 import ssl
 import sys
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -140,6 +141,23 @@ class WorkerClientTest(unittest.TestCase):
                 self.reply(HEALTH, length=length, extra_headers=headers)
                 with self.assertRaises(WorkerProtocolError):
                     self.client.health()
+
+    def test_empty_targets_and_observation_freshness(self):
+        self.reply_status()
+        self.assertEqual(self.client.storage_status(), {})
+        self.reply_status(STATUS)
+        observation = self.client.storage_status()["cache"]
+        five = timedelta(seconds=5)
+        timestamp = observation.observed_at
+        self.assertTrue(observation.is_fresh(timestamp + five, max_age=five))
+        self.assertFalse(observation.is_fresh(timestamp + five * 2, max_age=five))
+        self.assertFalse(observation.is_fresh(timestamp - five, max_age=five))
+        self.assertTrue(observation.is_fresh(timestamp - five, max_age=five, future_skew=five))
+        with self.assertRaises(ValueError):
+            observation.is_fresh(timestamp.replace(tzinfo=None), max_age=five)
+        self.reply({"protocol_version": "v1", "mode": "observation", "targets": []})
+        with self.assertRaisesRegex(WorkerProtocolError, "mode"):
+            self.client.storage_status()
 
     def test_tls_credentials_are_required(self):
         with self.assertRaises(ValueError):
