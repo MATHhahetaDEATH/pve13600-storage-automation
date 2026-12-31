@@ -6,7 +6,7 @@ import math
 import re
 import ssl
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 
 from storage import MAX_BYTES, StorageStatus
@@ -44,6 +44,7 @@ class WorkerObservation:
     storage_id: str
     observed_at: datetime
     status: StorageStatus
+    diagnostics: tuple[str, ...] = ()
 
     def is_fresh(self, now: datetime, *, max_age: timedelta,
                  future_skew: timedelta = timedelta(0)) -> bool:
@@ -93,11 +94,21 @@ def _observation(data):
 
 class WorkerClient:
     def __init__(self, host: str, *, server_ca, client_cert, client_key,
-                 port: int = 9443, timeout: float = 5.0):
+                 port: int = 9443, timeout: float = 5.0, expected_mode: str = "simulation",
+                 expected_storage_ids=(), max_observation_age: timedelta = timedelta(seconds=120)):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("Worker timeout must be positive and finite.")
         if not server_ca or not client_cert or not client_key:
             raise ValueError("Worker server CA and client certificate/key are required.")
+        if expected_mode not in ("simulation", "observation"):
+            raise ValueError("Unsupported Worker mode.")
+        ids = list(expected_storage_ids)
+        if (any(not isinstance(value, str) or not STORAGE_ID.fullmatch(value) for value in ids)
+                or len(ids) != len(set(ids)) or len(ids) > MAX_TARGETS
+                or (expected_mode == "observation" and not ids)):
+            raise ValueError("Observation mode requires distinct expected storage IDs.")
+        if max_observation_age <= timedelta(0):
+            raise ValueError("Invalid Worker observation freshness limits.")
         context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=server_ca)
         context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.hostname_checks_common_name = False
@@ -106,6 +117,17 @@ class WorkerClient:
         self._host = host
         self._port = port
         self._timeout = timeout
+        self._expected_mode = expected_mode
+        self._expected_ids = frozenset(ids)
+        self._max_observation_age = max_observation_age
+
+    @property
+    def expected_mode(self) -> str:
+        return self._expected_mode
+
+    @property
+    def expected_storage_ids(self) -> frozenset[str]:
+        return self._expected_ids
 
     def health(self) -> str:
         payload = self._get_json("/v1/health")
@@ -115,7 +137,10 @@ class WorkerClient:
 
     def storage_status(self) -> dict[str, WorkerObservation]:
         payload = self._get_json("/v1/storage/status")
-        if payload.keys() != {"protocol_version", "mode", "targets"}:
+        fields = {"protocol_version", "mode", "targets"}
+        if self.expected_mode == "observation":
+            fields.add("diagnostics")
+        if payload.keys() != fields:
             raise WorkerProtocolError("Invalid Worker status response.")
         targets = payload["targets"]
         if not isinstance(targets, list) or len(targets) > MAX_TARGETS:
@@ -127,6 +152,33 @@ class WorkerClient:
             if observation.storage_id in result:
                 raise WorkerProtocolError("Duplicate Worker storage ID.")
             result[observation.storage_id] = observation
+        if self._expected_ids and result.keys() != self._expected_ids:
+            raise WorkerProtocolError("Unexpected or missing Worker storage ID.")
+        if self.expected_mode == "observation":
+            diagnostics = self._diagnostics(payload["diagnostics"], result)
+            now = datetime.now(timezone.utc)
+            for storage_id, observation in result.items():
+                if not observation.is_fresh(
+                    now, max_age=self._max_observation_age,
+                ):
+                    raise WorkerProtocolError("Worker observation is stale or in the future.")
+                result[storage_id] = replace(observation, diagnostics=tuple(diagnostics[storage_id]))
+        return result
+
+    @staticmethod
+    def _diagnostics(data, observations):
+        if not isinstance(data, list) or len(data) > 4 * MAX_TARGETS:
+            raise WorkerProtocolError("Invalid Worker diagnostics list.")
+        result = {storage_id: [] for storage_id in observations}
+        for item in data:
+            if not isinstance(item, dict) or item.keys() != {"storage_id", "code"}:
+                raise WorkerProtocolError("Invalid Worker diagnostic fields.")
+            storage_id, code = item["storage_id"], item["code"]
+            if (not isinstance(storage_id, str) or storage_id not in result
+                    or not isinstance(code, str) or not STORAGE_ID.fullmatch(code)
+                    or code in result[storage_id]):
+                raise WorkerProtocolError("Invalid or duplicate Worker diagnostic.")
+            result[storage_id].append(code)
         return result
 
     def _get_json(self, path: str) -> dict:
@@ -165,7 +217,7 @@ class WorkerClient:
                     or not isinstance(error["message"], str)):
                 raise WorkerProtocolError("Invalid Worker error response.")
             raise WorkerHTTPError(status, error["code"])
-        if status != 200 or data.get("mode") != "simulation":
+        if status != 200 or data.get("mode") != self.expected_mode:
             raise WorkerProtocolError("Unsupported Worker response status or mode.")
         return data
 

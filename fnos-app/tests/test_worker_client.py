@@ -6,14 +6,15 @@ import json
 import ssl
 import sys
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app/server"))
-from storage import MAX_BYTES, StorageTarget
+from storage import MAX_BYTES, StoragePath, StoragePlanner, StorageTarget
 from worker_client import (MAX_RESPONSE_BYTES, WorkerClient, WorkerHTTPError,
                            WorkerProtocolError, WorkerTransportError)
+from worker_storage import WorkerStorageBackend
 
 HEALTH = {"protocol_version": "v1", "mode": "simulation", "status": "ok"}
 STATUS = {
@@ -158,6 +159,108 @@ class WorkerClientTest(unittest.TestCase):
         self.reply({"protocol_version": "v1", "mode": "observation", "targets": []})
         with self.assertRaisesRegex(WorkerProtocolError, "mode"):
             self.client.storage_status()
+
+    def observation_client(self, *ids):
+        with patch("ssl.create_default_context", return_value=self.context), \
+                patch.object(self.context, "load_cert_chain"):
+            return WorkerClient("worker.invalid", server_ca="ca", client_cert="certificate",
+                                client_key="key", expected_mode="observation", expected_storage_ids=ids,
+                                max_observation_age=timedelta(seconds=10))
+
+    def observation_target(self, **updates):
+        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return {**STATUS, "observed_at": timestamp, **updates}
+
+    def reply_observation(self, targets, diagnostics=()):
+        self.reply({"protocol_version": "v1", "mode": "observation",
+                    "targets": targets, "diagnostics": list(diagnostics)})
+
+    def test_observation_modes_are_explicit_and_diagnostics_are_typed(self):
+        client = self.observation_client("cache")
+        self.reply(HEALTH)
+        with self.assertRaisesRegex(WorkerProtocolError, "mode"):
+            client.health()
+        self.reply({**HEALTH, "mode": "observation"})
+        self.assertEqual(client.health(), "observation")
+
+        target = self.observation_target()
+        diagnostic = {"storage_id": "cache", "code": "configured_maintenance"}
+        self.reply_observation([target], [diagnostic])
+        self.assertEqual(client.storage_status()["cache"].diagnostics, ("configured_maintenance",))
+        for invalid in ([diagnostic, diagnostic], [{**diagnostic, "storage_id": "unknown"}],
+                        [{**diagnostic, "code": 3}], [{**diagnostic, "path": "private"}]):
+            with self.subTest(invalid=invalid):
+                self.reply_observation([target], invalid)
+                with self.assertRaises(WorkerProtocolError):
+                    client.storage_status()
+        self.reply({"protocol_version": "v1", "mode": "observation", "targets": [target]})
+        with self.assertRaises(WorkerProtocolError):
+            client.storage_status()
+
+    def test_observation_rejects_unknown_missing_and_duplicate_targets(self):
+        client = self.observation_client("cache")
+        valid = self.observation_target()
+        for invalid in ([], [{**valid, "storage_id": "unexpected"}], [valid, valid]):
+            with self.subTest(invalid=invalid):
+                self.reply_observation(invalid)
+                with self.assertRaises(WorkerProtocolError):
+                    client.storage_status()
+
+    def test_observation_rejects_stale_and_future_targets(self):
+        client = self.observation_client("cache")
+        now = datetime.now(timezone.utc)
+        for offset in (-30, 30):
+            timestamp = (now + timedelta(seconds=offset)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self.reply_observation([self.observation_target(observed_at=timestamp)])
+            with self.assertRaisesRegex(WorkerProtocolError, "stale or in the future"):
+                client.storage_status()
+
+    def test_planner_uses_one_snapshot_and_blocks_on_transport_or_protocol_failure(self):
+        targets = (StorageTarget("array", "Test", "mock-array"), StorageTarget("active", "Test", "mock-active"))
+        client = self.observation_client("array", "active")
+        backend = WorkerStorageBackend(client, targets)
+        planner = StoragePlanner(targets, backend)
+        locations = (StoragePath("array", "resources/demo"), StoragePath("active", "resources/demo"))
+        observations = [
+            self.observation_target(storage_id="array", mount_identity="mock-array", read_only=False),
+            self.observation_target(storage_id="active", mount_identity="mock-active", read_only=False),
+        ]
+        self.reply_observation(observations)
+        self.assertTrue(planner.preview(*locations, 1, "relocation")["allowed"])
+        self.connection.request.assert_called_once()
+
+        for cause in (ConnectionRefusedError(), ssl.SSLCertVerificationError(), TimeoutError()):
+            self.connection.connect.side_effect = cause
+            plan = planner.preview(*locations, 1, "relocation")
+            self.assertFalse(plan["allowed"])
+            self.assertEqual({reason["code"] for reason in plan["blockers"]}, {"unknown_status"})
+        self.connection.connect.side_effect = None
+
+        self.reply({"protocol_version": "v1", "error": {"code": "observation_failed", "message": "test"}},
+                   status=503)
+        self.assertFalse(planner.preview(*locations, 1, "relocation")["allowed"])
+        self.reply_status(*observations)
+        self.assertFalse(planner.preview(*locations, 1, "relocation")["allowed"])
+        self.reply_observation(observations[:1])
+        self.assertFalse(planner.preview(*locations, 1, "relocation")["allowed"])
+
+        for change, blocked_by in (
+            ({"read_only": True}, "read_only"), ({"maintenance": True}, "maintenance"),
+            ({"mount_identity": "wrong"}, "mount_identity_mismatch"),
+            ({"observed_at": "2000-01-01T00:00:00Z"}, "unknown_status"),
+            ({"observed_at": "9999-01-01T00:00:00Z"}, "unknown_status"),
+        ):
+            self.reply_observation([observations[0], {**observations[1], **change}])
+            plan = planner.preview(*locations, 1, "relocation")
+            self.assertFalse(plan["allowed"])
+            self.assertIn(blocked_by, {reason["code"] for reason in plan["blockers"]})
+
+        self.reply_observation(observations, [{"storage_id": "active", "code": "mount_changed"}])
+        self.assertFalse(planner.preview(*locations, 1, "relocation")["allowed"])
+        with self.assertRaises(ValueError):
+            WorkerStorageBackend(self.client, targets)
+        with self.assertRaises(ValueError):
+            WorkerStorageBackend(client, targets[:1])
 
     def test_tls_credentials_are_required(self):
         with self.assertRaises(ValueError):

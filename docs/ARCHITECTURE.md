@@ -48,7 +48,7 @@ qBittorrent 生成原始种子与资源，FPK 管理资源与存储位置。用�
 ## 未来接口边界与未决事项
 
 - **文件定位与硬链接**。未来由 Worker 接收逻辑位置和授权上下文，返回不透明的物理定位及文件系统身份。需要确定 Array 的实际落盘识别方式、跨卷或子卷行为、符号链接和 TOCTOU 防护。展示库位置与来源跨文件系统时的复制策略尚未决定。
-- **容量与计划**。保留 `StorageBackend.status(storage_id)` 作为观测边界。未来要求新鲜度和实际候选物理目标的可用空间，在 Worker 执行时重新核验身份、容量和保护状态。预览通过仅表示样例规则可行。
+- **容量与计划**。`StorageBackend.snapshot()` 每次规划只返回一份观测。未来要求新鲜度和实际候选物理目标的可用空间，在 Worker 执行时重新核验身份、容量和保护状态。预览通过仅表示样例规则可行。
 - **Worker 与任务恢复**。未来接口只接受类型化操作、经授权的逻辑位置和幂等键。计划进入持久化任务后才有排队、执行、校验、切换和清理等状态。需要决定数据库、协议、权限、事务日志、校验强度、取消及重启恢复策略。源侧清理应等待目标校验和做种重新确认。
 - **应用集成**。原始种子资源目录稳定标识、qBittorrent 暂停与恢复的边界、字幕关联、展示库目标布局及影视应用接入仍需设计。
 
@@ -60,4 +60,4 @@ mock 不读写生产存储，不访问网络，无实际执行或 shell 接口�
 
 ## Unraid 只读诊断阶段
 
-Worker 的 LinuxObserver 仅由显式 `-observe-once -config <私有配置>` 启用。它核对指定阵列槽位和真实挂载，在已确认的挂载上读取文件系统统计。独立 Cache 和 Active 各自观测。Array 合计仅包含配置中的数据盘。诊断结果使用 `mode: "observation"`，HTTPS Worker 和 FPK 仍各自使用模拟观测。私有配置和连接生产环境前的核实项见 [Storage Worker 协议](STORAGE-PROTOCOL.md)。
+Worker 的 LinuxObserver 通过显式 `-observe-once` 或 `-mode observation` 加私有配置启用。它核对指定阵列槽位和真实挂载，在已确认的挂载上读取文件系统统计。独立 Cache 和 Active 各自观测。Array 合计仅包含配置中的数据盘。真实观测使用 `mode: "observation"`。HTTPS 默认模拟。显式真实服务通过单一后台采集器发布有时效的只读快照，并要求 CA 验证和客户端证书指纹授权。FPK 默认页面和生命周期继续使用模拟后端。独立使用 WorkerStorageBackend 时，从已验证的新鲜快照完成一次规划，故障时按未知阻断。私有配置和连接生产环境前的核实项见 [Storage Worker 协议](STORAGE-PROTOCOL.md)。

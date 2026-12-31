@@ -39,7 +39,8 @@ type arrayConfig struct {
 }
 
 type observerConfig struct {
-	Targets []targetConfig `json:"targets"`
+	Targets                   []targetConfig `json:"targets"`
+	AllowedClientFingerprints []string       `json:"allowed_client_fingerprints"`
 }
 
 func readObserverConfig(input io.Reader) (observerConfig, error) {

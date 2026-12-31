@@ -288,3 +288,28 @@ func TestEmptyTargetsAreAnArray(t *testing.T) {
 		}
 	}
 }
+
+func TestObserveOnceEmitsOneSnapshotWithNoHTTPSConfiguration(t *testing.T) {
+	calls := 0
+	var output strings.Builder
+	err := observeOnce(context.Background(), strings.NewReader(exampleObserverConfig), &output,
+		func(config observerConfig) (Observer, error) {
+			if len(config.Targets) != 3 || len(config.AllowedClientFingerprints) != 0 {
+				t.Fatalf("unexpected diagnostic configuration: %+v", config)
+			}
+			return observeFunc(func(context.Context) ObservationReport {
+				calls++
+				return ObservationReport{Diagnostics: []Diagnostic{{StorageID: "array", Code: "array_stopped"}}}
+			}), nil
+		})
+	if err != nil || calls != 1 {
+		t.Fatalf("one-shot diagnostic calls=%d error=%v", calls, err)
+	}
+	var payload statusResponse
+	if err := json.Unmarshal([]byte(output.String()), &payload); err != nil ||
+		payload.Mode != observationMode || payload.ProtocolVersion != "v1" ||
+		payload.Targets == nil || len(payload.Targets) != 0 || payload.Diagnostics == nil ||
+		len(*payload.Diagnostics) != 1 || (*payload.Diagnostics)[0].Code != "array_stopped" {
+		t.Fatalf("unexpected diagnostic output: %s (%v)", output.String(), err)
+	}
+}

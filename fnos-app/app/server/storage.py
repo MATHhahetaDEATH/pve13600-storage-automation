@@ -1,5 +1,6 @@
 """Logical storage observations and dry-run planning. No physical operations."""
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Protocol
 import unicodedata
@@ -56,8 +57,8 @@ class StorageStatus:
 
 
 class StorageBackend(Protocol):
-    def status(self, storage_id: str) -> StorageStatus:
-        """Return an observation for a configured storage ID, or unknown status."""
+    def snapshot(self) -> Mapping[str, StorageStatus]:
+        """Return one coherent set of observations. Missing IDs are unknown."""
 
 
 class MockStorageBackend:
@@ -66,6 +67,9 @@ class MockStorageBackend:
 
     def status(self, storage_id: str) -> StorageStatus:
         return self._observations.get(storage_id, StorageStatus())
+
+    def snapshot(self) -> Mapping[str, StorageStatus]:
+        return self._observations.copy()
 
 
 @dataclass(frozen=True)
@@ -81,8 +85,9 @@ class StoragePlanner:
 
     def statuses(self) -> list[dict]:
         result = []
+        snapshot = self._backend.snapshot()
         for target in self._targets.values():
-            status = self._backend.status(target.storage_id)
+            status = snapshot.get(target.storage_id, StorageStatus())
             result.append({
                 "storage_id": target.storage_id,
                 "purpose": target.purpose,
@@ -124,8 +129,9 @@ class StoragePlanner:
             raise ValueError("Migration preview requires different logical storage targets.")
 
         blockers = []
+        snapshot = self._backend.snapshot()
         for target, role in ((src, "source"), (dst, "destination")):
-            status = self._backend.status(target.storage_id)
+            status = snapshot.get(target.storage_id, StorageStatus())
             codes = status.blockers(target)
             if purpose == "active_seeding" and target.storage_id != ACTIVE_SEEDING_ROUTE[role]:
                 codes.append(f"{role}_policy")

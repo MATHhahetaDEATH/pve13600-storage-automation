@@ -58,7 +58,7 @@ type statusResponse struct {
 	ProtocolVersion string          `json:"protocol_version"`
 	Mode            string          `json:"mode"`
 	Targets         []StorageStatus `json:"targets"`
-	Diagnostics     []Diagnostic    `json:"diagnostics,omitempty"`
+	Diagnostics     *[]Diagnostic   `json:"diagnostics,omitempty"`
 }
 
 func statusPayload(mode string, report ObservationReport) statusResponse {
@@ -66,7 +66,15 @@ func statusPayload(mode string, report ObservationReport) statusResponse {
 	if targets == nil {
 		targets = []StorageStatus{}
 	}
-	return statusResponse{protocolVersion, mode, targets, report.Diagnostics}
+	var diagnostics *[]Diagnostic
+	if mode == observationMode {
+		values := report.Diagnostics
+		if values == nil {
+			values = []Diagnostic{}
+		}
+		diagnostics = &values
+	}
+	return statusResponse{protocolVersion, mode, targets, diagnostics}
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {
@@ -89,6 +97,12 @@ func reject(w http.ResponseWriter, status int, code, message string) {
 }
 
 func handle(w http.ResponseWriter, r *http.Request) {
+	handleRequest(w, r, mode, func() (ObservationReport, string) {
+		return MockObserver{}.Observe(r.Context()), ""
+	})
+}
+
+func handleRequest(w http.ResponseWriter, r *http.Request, mode string, snapshot func() (ObservationReport, string)) {
 	// Only canonical, fixed endpoints. No redirects, queries or request bodies.
 	path := r.URL.EscapedPath()
 	if path != "/v1/health" && path != "/v1/storage/status" {
@@ -109,5 +123,10 @@ func handle(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, response{ProtocolVersion: protocolVersion, Mode: mode, Status: "ok"})
 		return
 	}
-	writeJSON(w, http.StatusOK, statusPayload(mode, MockObserver{}.Observe(r.Context())))
+	report, unavailable := snapshot()
+	if unavailable != "" {
+		reject(w, http.StatusServiceUnavailable, unavailable, "No current storage observation.")
+		return
+	}
+	writeJSON(w, http.StatusOK, statusPayload(mode, report))
 }
