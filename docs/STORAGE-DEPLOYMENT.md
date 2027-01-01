@@ -113,10 +113,10 @@ root 监督器在 `/run` 运行，启动 root 只读采集器与专用账户 HTT
 
    初始 `selection.json` 使用 `{"current":"r1"}`。现有修订和清单应作为不可变材料管理。服务运行期间由 `upgrade` 和 `rollback` 写入 `selection.json`。
 
-5. 在启动盘引导目录准备 `settings.json`，填写独立核验的挂载信息和为 `pvestorage-worker` 预留的数值 UID/GID（均须为 100–65533）。以下是占位示例。监督器检查 `/etc/passwd`、`/etc/group`、`/etc/shadow`，发现同名、同号、组成员冲突或未由本次开机创建的账号就拒绝启动。它使用 `/usr/sbin/groupadd` 和 `/usr/sbin/useradd` 创建无 home、锁定密码、`/bin/false` 的账号，HTTPS 进程清空附加组。依赖 Unraid 的本地账户表在冷启动时还原为未创建状态。
+5. 在启动盘引导目录准备 `settings.json`，填写独立核验的挂载信息和为 `pvestorage-worker` 预留的数值 UID/GID（均须为 100–65533）。`deployment_inode` 是部署根的必填数值 inode。先确认部署根为管理员创建的普通目录，属主为 `root:root`，模式为 `0700`，与 Cache 根位于同一 Btrfs 子卷。然后用 `stat -c '%i' -- "$cache_mount/.pvestorage-worker"` 记录 inode。Cache 根允许沿用 Unraid 的 `nobody:users 0777`。父目录可写意味着目录项仍可能被重命名或替换。监督器通过描述符读取固定路径，只接受已核验子卷中的配置 inode，并在发布暂存版本和提交持久选择前复核路径。更新已有部署时，将核验后的 inode 写入设置，并重新计算引导中的设置和监督器摘要。恢复到新目录时，需先独立核验恢复内容再更新 inode。以下是占位示例。监督器检查 `/etc/passwd`、`/etc/group`、`/etc/shadow`，发现同名、同号、组成员冲突或未由本次开机创建的账号就拒绝启动。它使用 `/usr/sbin/groupadd` 和 `/usr/sbin/useradd` 创建无 home、锁定密码、`/bin/false` 的账号，HTTPS 进程清空附加组。依赖 Unraid 的本地账户表在冷启动时还原为未创建状态。
 
    ```json
-   {"mount":"/mnt/example-cache","device":"/dev/example","uuid":"00000000-0000-0000-0000-000000000001","uid":12345,"gid":12345,"listen":"127.0.0.1:9443"}
+   {"mount":"/mnt/example-cache","device":"/dev/example","uuid":"00000000-0000-0000-0000-000000000001","deployment_inode":123456,"uid":12345,"gid":12345,"listen":"127.0.0.1:9443"}
    ```
 
 6. 安装引导文件后，对照可信构建记录核对它们的 SHA-256。操作员在自己的 `/boot/config/go` 中把以下调用置于启动 `emhttpd` 之前。三个参数是**核验后固定下来的**小写摘要，按二进制、设置、事件脚本的顺序。启动盘及 `config/go` 是本机 root 信任边界。引导复制并校验这三项，仅在存在普通文件 `enabled` 时安装独立事件脚本、启动监督器。确认以上步骤后，操作员创建空的 `enabled` 文件来显式启用。引导入口建立在 Unraid 的事件分发和启动顺序上，实际系统仍需验收。[Unraid 启动文档](https://docs.unraid.net/unraid-os/troubleshooting/common-issues/boot-and-startup-failures/) · [Unraid 事件分发源码](https://github.com/unraid/webgui/blob/master/sbin/emhttp_event)

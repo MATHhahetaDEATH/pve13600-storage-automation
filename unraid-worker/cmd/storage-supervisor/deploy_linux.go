@@ -33,12 +33,13 @@ var uuidPattern = regexp.MustCompile(`(?i)^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]
 var errSelectionSync = errors.New("selection published but directory sync failed")
 
 type settings struct {
-	Mount  string `json:"mount"`
-	Device string `json:"device"`
-	UUID   string `json:"uuid"`
-	UID    int    `json:"uid"`
-	GID    int    `json:"gid"`
-	Listen string `json:"listen"`
+	Mount           string `json:"mount"`
+	Device          string `json:"device"`
+	UUID            string `json:"uuid"`
+	DeploymentInode uint64 `json:"deployment_inode"`
+	UID             int    `json:"uid"`
+	GID             int    `json:"gid"`
+	Listen          string `json:"listen"`
 }
 
 func (s settings) valid() bool {
@@ -47,7 +48,8 @@ func (s settings) valid() bool {
 	return filepath.Dir(s.Mount) == "/mnt" && filepath.Clean(s.Mount) == s.Mount &&
 		s.Mount != "/mnt/user" && s.Mount != "/mnt/user0" && strings.HasPrefix(s.Device, "/dev/") &&
 		filepath.Clean(s.Device) == s.Device && !strings.ContainsAny(s.Mount+s.Device, "\x00\r\n") &&
-		uuidPattern.MatchString(s.UUID) && s.UID >= 100 && s.UID < 65534 && s.GID >= 100 && s.GID < 65534 &&
+		uuidPattern.MatchString(s.UUID) && s.DeploymentInode != 0 &&
+		s.UID >= 100 && s.UID < 65534 && s.GID >= 100 && s.GID < 65534 &&
 		listenErr == nil && portErr == nil && p >= 1024 && p <= 65535
 }
 
@@ -160,6 +162,24 @@ func privateDir(parent *os.File, name string, id uint64) (*os.File, error) {
 	return file, nil
 }
 
+func openPrivateDeployment(root *os.File, id, inode uint64) (*os.File, error) {
+	base, err := privateDir(root, deployDir, id)
+	if err != nil {
+		return nil, errors.New("private deployment directory unavailable or unsafe")
+	}
+	rootInfo, rootErr := root.Stat()
+	baseInfo, baseErr := base.Stat()
+	// Btrfs inode numbers are scoped to a subvolume. Match the device
+	// reported by the open mount root to exclude nested subvolumes.
+	if rootErr != nil || baseErr != nil || inode == 0 ||
+		baseInfo.Sys().(*syscall.Stat_t).Dev != rootInfo.Sys().(*syscall.Stat_t).Dev ||
+		baseInfo.Sys().(*syscall.Stat_t).Ino != inode {
+		base.Close()
+		return nil, errors.New("private deployment directory identity mismatch")
+	}
+	return base, nil
+}
+
 func openDeployment(ctx context.Context, s settings) (*os.File, uint64, error) {
 	id, err := systemMount(ctx, s)
 	if err != nil {
@@ -175,16 +195,29 @@ func openDeployment(ctx context.Context, s settings) (*os.File, uint64, error) {
 	defer root.Close()
 	actual, err := mountID(root)
 	var fs syscall.Statfs_t
-	info, statErr := root.Stat()
-	if err != nil || actual != id || statErr != nil || info.Sys().(*syscall.Stat_t).Uid != 0 ||
+	if err != nil || actual != id ||
 		syscall.Fstatfs(int(root.Fd()), &fs) != nil || uint32(fs.Type) != 0x9123683e {
 		return nil, 0, errors.New("unsafe or replaced deployment mount")
 	}
-	base, err := privateDir(root, deployDir, id)
+	base, err := openPrivateDeployment(root, id, s.DeploymentInode)
 	if err != nil {
-		return nil, 0, errors.New("private deployment directory unavailable or unsafe")
+		return nil, 0, err
 	}
 	return base, id, nil
+}
+
+func recheckDeployment(ctx context.Context, s settings, original os.FileInfo, id uint64,
+	open func(context.Context, settings) (*os.File, uint64, error)) error {
+	base, currentID, err := open(ctx, s)
+	if err != nil {
+		return err
+	}
+	defer base.Close()
+	info, err := base.Stat()
+	if err != nil || currentID != id || !os.SameFile(original, info) {
+		return errors.New("private deployment directory moved or changed")
+	}
+	return nil
 }
 
 func readMaterial(file *os.File, limit int64, mode os.FileMode, gid uint32, allowUnlinked bool) ([]byte, error) {
@@ -269,6 +302,10 @@ func stage(ctx context.Context, path string, s settings, intent request,
 		return staged{}, err
 	}
 	defer base.Close()
+	original, err := base.Stat()
+	if err != nil {
+		return staged{}, errors.New("cannot identify private deployment directory")
+	}
 	before, err := readSelection(base, id)
 	if err != nil {
 		return staged{}, err
@@ -320,6 +357,9 @@ func stage(ctx context.Context, path string, s settings, intent request,
 	if err := preflight(ctx, tmp, s); err != nil {
 		return staged{}, err
 	}
+	if err := recheckDeployment(ctx, s, original, id, open); err != nil {
+		return staged{}, err
+	}
 	final := filepath.Join(path, "version-"+strings.TrimPrefix(filepath.Base(tmp), ".stage-"))
 	if ctx.Err() != nil || os.Rename(tmp, final) != nil {
 		return staged{}, errors.New("cannot publish runtime version")
@@ -362,16 +402,22 @@ func commitSelection(ctx context.Context, s settings, candidate staged) error {
 		return err
 	}
 	defer base.Close()
+	original, err := base.Stat()
+	if err != nil {
+		return errors.New("cannot identify private deployment directory")
+	}
 	current, err := readSelection(base, id)
 	if err != nil || current != candidate.before || ctx.Err() != nil {
 		return errors.New("persistent selection changed before commit")
 	}
 	// Anchor temp creation and rename to the validated directory descriptor,
 	// even if the mount is detached while the transaction is in progress.
-	return writeSelection(ctx, base, selection{candidate.release, current.Current})
+	return writeSelection(ctx, base, selection{candidate.release, current.Current}, func() error {
+		return recheckDeployment(ctx, s, original, id, openDeployment)
+	})
 }
 
-func writeSelection(ctx context.Context, base *os.File, value selection) error {
+func writeSelection(ctx context.Context, base *os.File, value selection, recheck func() error) error {
 	var suffix [16]byte
 	if _, err := rand.Read(suffix[:]); err != nil {
 		return errors.New("cannot prepare selection transaction")
@@ -387,7 +433,13 @@ func writeSelection(ctx context.Context, base *os.File, value selection) error {
 	writeErr := json.NewEncoder(file).Encode(value)
 	syncErr := file.Sync()
 	closeErr := file.Close()
-	if errors.Join(writeErr, syncErr, closeErr) != nil || ctx.Err() != nil || syscall.Renameat(dir, name, dir, "selection.json") != nil {
+	if errors.Join(writeErr, syncErr, closeErr) != nil || ctx.Err() != nil {
+		return errors.New("cannot publish selection transaction")
+	}
+	if err := recheck(); err != nil {
+		return err
+	}
+	if ctx.Err() != nil || syscall.Renameat(dir, name, dir, "selection.json") != nil {
 		return errors.New("cannot publish selection transaction")
 	}
 	// After rename the new selection is visible. A failed directory sync

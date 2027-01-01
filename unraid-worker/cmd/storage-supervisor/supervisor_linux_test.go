@@ -44,6 +44,78 @@ func TestDeploymentIdentity(t *testing.T) {
 	}
 }
 
+func TestPinnedDeploymentUnderWritablePoolRoot(t *testing.T) {
+	path := rootFixture(t)
+	if err := os.Chown(path, 65534, 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0777); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	id, err := mountID(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(path, deployDir)
+	if err := os.Mkdir(name, 0700); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inode := info.Sys().(*syscall.Stat_t).Ino
+	base, err := openPrivateDeployment(root, id, inode)
+	if err != nil {
+		t.Fatalf("valid deployment under non-root writable pool: %v", err)
+	}
+	defer base.Close()
+	assertRejected := func(pin uint64) {
+		t.Helper()
+		if opened, err := openPrivateDeployment(root, id, pin); err == nil {
+			opened.Close()
+			t.Fatal("accepted unpinned or moved deployment directory")
+		}
+	}
+	assertRejected(0)
+	assertRejected(inode + 1)
+	moved := name + ".moved"
+	if err := os.Rename(name, moved); err != nil {
+		t.Fatal(err)
+	}
+	assertRejected(inode)
+	if err := os.Symlink(moved, name); err != nil {
+		t.Fatal(err)
+	}
+	assertRejected(inode)
+	if err := os.Remove(name); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(name, 0700); err != nil {
+		t.Fatal(err)
+	}
+	assertRejected(inode)
+	open := func(context.Context, settings) (*os.File, uint64, error) {
+		current, err := openPrivateDeployment(root, id, inode)
+		return current, id, err
+	}
+	recheck := func() error { return recheckDeployment(context.Background(), settings{}, info, id, open) }
+	if err := writeSelection(context.Background(), base, selection{Current: "new"}, recheck); err == nil {
+		t.Fatal("committed a selection through a moved directory descriptor")
+	}
+	for _, dir := range []string{name, moved} {
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("failed selection left files in %s: %v %v", dir, entries, err)
+		}
+	}
+}
+
 func TestMaterialChecks(t *testing.T) {
 	path := rootFixture(t)
 	for _, name := range []string{"tls", "tls/r1", "out"} {
