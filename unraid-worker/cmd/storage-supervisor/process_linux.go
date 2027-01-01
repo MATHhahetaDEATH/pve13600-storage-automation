@@ -32,11 +32,12 @@ func spawn(path string, s settings, collector bool, lease, parent *os.File) (*pr
 	defer writer.Close()
 	cmd := workerCommand(context.Background(), path, s, collector, "-managed")
 	cmd.ExtraFiles = []*os.File{writer, lease, parent}
+	started := time.Now()
 	if err := cmd.Start(); err != nil {
 		reader.Close()
 		return nil, err
 	}
-	p := &process{child: cmd.Process, done: make(chan struct{}), ready: make(chan bool, 1), started: time.Now(), collector: collector}
+	p := &process{child: cmd.Process, done: make(chan struct{}), ready: make(chan bool, 1), started: started, collector: collector}
 	go func() {
 		defer reader.Close()
 		var value [1]byte

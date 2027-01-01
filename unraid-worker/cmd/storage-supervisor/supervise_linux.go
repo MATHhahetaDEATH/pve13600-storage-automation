@@ -17,6 +17,8 @@ import (
 )
 
 const pollInterval = 100 * time.Millisecond
+const candidateHealthLimit = 75 * time.Second
+const snapshotMaxAge = 120 * time.Second
 
 type stageResult struct {
 	version staged
@@ -40,6 +42,7 @@ type supervisor struct {
 	transaction      request
 	previous         status
 	readyAt          time.Time
+	healthDeadline   time.Time
 	stopSince        time.Time
 	spawnWorker      func(string, settings, bool, *os.File, *os.File) (*process, error)
 	commit           func(context.Context, settings, staged) error
@@ -166,6 +169,7 @@ func (s *supervisor) tick(now time.Time, intent request) {
 				removeVersion(s.old)
 				s.old = staged{}
 				s.active.before = selection{Current: s.active.release, Previous: s.active.before.Current}
+				s.healthDeadline = time.Time{}
 				s.phase = "running"
 				if err != nil {
 					logWarning(s.path, err.Error())
@@ -183,11 +187,16 @@ func (s *supervisor) tick(now time.Time, intent request) {
 		}
 		s.collector, s.https = serviceProcess{}, serviceProcess{}
 		s.readyAt = time.Time{}
+		s.healthDeadline = time.Time{}
 		s.clearSnapshot()
 		switch s.phase {
 		case "rollback":
 			removeVersion(s.active)
 			s.active, s.old = s.old, staged{}
+			if s.active.path == "" {
+				s.phase = "failed"
+				return
+			}
 		case "exhausted":
 			s.clearVersions()
 			s.phase = "failed"
@@ -262,6 +271,17 @@ func (s *supervisor) finishStage(result stageResult) {
 }
 
 func (s *supervisor) monitor(now time.Time) {
+	candidate := s.staging == nil && s.committing == nil &&
+		(s.old.path != "" || s.active.before.Current != s.active.release)
+	if candidate {
+		if s.healthDeadline.IsZero() {
+			s.healthDeadline = now.Add(candidateHealthLimit)
+		}
+		if !now.Before(s.healthDeadline) {
+			s.beginStop("rollback", "candidate_health_timeout")
+			return
+		}
+	}
 	collector := s.keepRunning(now, &s.collector, true)
 	https := s.keepRunning(now, &s.https, false)
 	if s.collector.failures >= restartLimit || s.https.failures >= restartLimit {
@@ -284,6 +304,11 @@ func (s *supervisor) monitor(now time.Time) {
 		s.phase = "starting"
 		return
 	}
+	if candidate && !worker.FreshSnapshotSince(s.snapshot, s.settings.GID, now, snapshotMaxAge, s.collector.child.started) {
+		s.readyAt = time.Time{}
+		s.phase = "starting"
+		return
+	}
 	s.result = strings.TrimSpace(strings.TrimSuffix(s.result, "worker_not_reaped"))
 	// A short stability window catches immediately exiting candidates.
 	if s.readyAt.IsZero() {
@@ -294,6 +319,7 @@ func (s *supervisor) monitor(now time.Time) {
 	}
 	if s.result != "" || s.active.before.Current == s.active.release {
 		s.phase = "running"
+		s.healthDeadline = time.Time{}
 		removeVersion(s.old)
 		s.old = staged{}
 		return
@@ -402,6 +428,7 @@ func (s *supervisor) clearVersions() {
 	s.active, s.old = staged{}, staged{}
 	s.collector, s.https = serviceProcess{}, serviceProcess{}
 	s.readyAt = time.Time{}
+	s.healthDeadline = time.Time{}
 	s.clearSnapshot()
 }
 
@@ -416,7 +443,7 @@ func (s *supervisor) publish() {
 		Collector: s.collector.child.alive(), HTTPS: s.https.child.alive(), Snapshot: "unavailable"}
 	value.Listening = value.HTTPS && s.https.child.listens && s.https.child.stopping.IsZero()
 	if value.Collector && s.collector.child.stopping.IsZero() && s.phase != "cutover" && s.phase != "rollback" {
-		value.Snapshot, value.AllTargetsReady = worker.SnapshotHealth(s.snapshot, s.settings.GID, time.Now(), 120*time.Second)
+		value.Snapshot, value.AllTargetsReady = worker.SnapshotHealth(s.snapshot, s.settings.GID, time.Now(), snapshotMaxAge)
 	}
 	if value != s.previous && writeLocal(filepath.Join(s.path, "status.json"), value) == nil {
 		if value.Result != "" && value.Result != s.previous.Result {

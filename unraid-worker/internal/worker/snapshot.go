@@ -192,6 +192,14 @@ func (store snapshotStore) current(now time.Time, maxAge time.Duration) (Observa
 	}
 }
 
+// FreshSnapshotSince requires a valid observation from the current collector run.
+// The collector publishes pending before signaling startup and records seconds.
+func FreshSnapshotSince(path string, gid int, now time.Time, maxAge time.Duration, started time.Time) bool {
+	store := snapshotStore{path: path, uid: 0, gid: gid}
+	report, unavailable := store.current(now, maxAge)
+	return unavailable == "" && !report.Targets[0].ObservedAt.Before(started.Truncate(time.Second))
+}
+
 // SnapshotHealth summarizes the same protected snapshot consumed by HTTPS.
 func SnapshotHealth(path string, gid int, now time.Time, maxAge time.Duration) (string, bool) {
 	store := snapshotStore{path: path, uid: 0, gid: gid}

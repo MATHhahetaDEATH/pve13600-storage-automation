@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/MATHhahetaDEATH/pve13600-storage-automation/unraid-worker/internal/worker"
 )
 
 func rootFixture(t *testing.T) string {
@@ -284,6 +286,10 @@ func TestProcessSignalAfterReapAndInheritedLease(t *testing.T) {
 
 func TestLifecycleUpgradeAndFailedRollback(t *testing.T) {
 	path := rootFixture(t)
+	snapshot := filepath.Join(path, "snapshot")
+	if err := initSnapshot(snapshot, 12346); err != nil {
+		t.Fatal(err)
+	}
 	stagePath := func() string {
 		p, err := os.MkdirTemp(path, "version-")
 		if err != nil {
@@ -301,7 +307,8 @@ func TestLifecycleUpgradeAndFailedRollback(t *testing.T) {
 		if err := writeLocal(filepath.Join(path, "request.json"), intent); err != nil {
 			t.Fatal(err)
 		}
-		s := supervisor{path: path, phase: "running", active: base, applied: 2, intent: intent,
+		now := time.Now().UTC().Truncate(time.Second)
+		s := supervisor{path: path, snapshot: snapshot, settings: settings{GID: 12346}, phase: "running", active: base, applied: 2, intent: intent,
 			commit: func(_ context.Context, _ settings, v staged) error { commits <- v; return nil },
 			spawnWorker: func(path string, _ settings, collector bool, _, _ *os.File) (*process, error) {
 				if !collector && path == candidate.path && broken {
@@ -310,14 +317,16 @@ func TestLifecycleUpgradeAndFailedRollback(t *testing.T) {
 				if path == base.path {
 					rolledBack++
 				}
-				p := &process{done: make(chan struct{}), ready: make(chan bool, 1), listens: true}
+				if collector && path == candidate.path {
+					writeCandidateSnapshot(t, snapshot, "ready", now)
+				}
+				p := &process{done: make(chan struct{}), ready: make(chan bool, 1), listens: true, started: now}
 				return p, nil
 			},
 		}
 		// Cutover normally signals an owned process. Use completed fake
 		// children in the test and simulate reaping upon candidate failure.
 		s.finishStage(stageResult{version: candidate})
-		now := time.Now()
 		for step := 0; step < 12 && s.phase != "running" && s.phase != "committing"; step++ {
 			if s.phase == "rollback" && s.collector.child.alive() {
 				close(s.collector.child.done)
@@ -338,6 +347,117 @@ func TestLifecycleUpgradeAndFailedRollback(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("healthy candidate was not committed")
 		}
+	}
+}
+
+func writeCandidateSnapshot(t *testing.T, path, state string, started time.Time) {
+	t.Helper()
+	targets := []worker.StorageStatus{}
+	failure := ""
+	switch state {
+	case "ready":
+		protected, online := true, true
+		identity := "synthetic-active"
+		capacity := uint64(100)
+		targets = append(targets, worker.StorageStatus{StorageID: "active", Online: &online, Mounted: &online,
+			ReadOnly: &protected, Maintenance: &protected, MountIdentity: &identity,
+			TotalBytes: &capacity, FreeBytes: &capacity, ObservedAt: started})
+	case "failed":
+		failure = "mount_inventory_failed"
+	}
+	data, err := json.Marshal(map[string]any{"snapshot_version": 1, "started_at": started,
+		"state": state, "failure": failure, "targets": targets, "diagnostics": []worker.Diagnostic{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(path, "snapshot.json")
+	if err := os.WriteFile(file, data, 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(file, 0, 12346); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCandidateHealthGate(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, test := range []struct {
+		name, state string
+		observed    time.Time
+		listening   bool
+	}{
+		{"pending", "pending", now, true},
+		{"failed", "failed", now, true},
+		{"invalid", "invalid", now, true},
+		{"stale", "ready", now.Add(-snapshotMaxAge - time.Second), true},
+		{"previous_collector", "ready", now.Add(-time.Second), true},
+		{"https_not_listening", "ready", now, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := rootFixture(t)
+			snapshot := filepath.Join(path, "snapshot")
+			if err := initSnapshot(snapshot, 12346); err != nil {
+				t.Fatal(err)
+			}
+			writeCandidateSnapshot(t, snapshot, test.state, test.observed)
+			intent := request{Serial: 2, Run: true}
+			s := supervisor{path: path, snapshot: snapshot, settings: settings{GID: 12346},
+				phase: "starting", intent: intent, applied: intent.Serial,
+				active:    staged{path: filepath.Join(path, "new"), release: "new", before: selection{Current: "old"}},
+				old:       staged{path: filepath.Join(path, "old"), release: "old", before: selection{Current: "old"}},
+				collector: serviceProcess{child: &process{done: make(chan struct{}), listens: true, started: now}},
+				https:     serviceProcess{child: &process{done: make(chan struct{}), listens: test.listening, started: now}},
+			}
+			s.tick(now, intent)
+			s.tick(now.Add(time.Second), intent)
+			if s.committing != nil || s.phase != "starting" {
+				t.Fatalf("unhealthy candidate advanced to %s", s.phase)
+			}
+			s.tick(now.Add(candidateHealthLimit), intent)
+			if s.phase != "rollback" || s.result != "candidate_health_timeout" {
+				t.Fatalf("health deadline did not trigger rollback: %s %s", s.phase, s.result)
+			}
+			// Simulate reaping and ensure the same request restores the old version.
+			close(s.collector.child.done)
+			close(s.https.child.done)
+			s.tick(now.Add(candidateHealthLimit+time.Second), intent)
+			if s.active.release != "old" || s.phase != "starting" {
+				t.Fatalf("did not restore prior runtime release: %s %s", s.active.release, s.phase)
+			}
+		})
+	}
+}
+
+func TestSelectionCommitFailureWithoutPriorRuntime(t *testing.T) {
+	path := rootFixture(t)
+	candidate, err := os.MkdirTemp(path, "version-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent := request{Serial: 2, Run: true}
+	selectionPath := filepath.Join(path, "selection.json")
+	want := selection{Current: "old", Previous: "older"}
+	if err := writeLocal(selectionPath, want); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	result <- errors.New("synthetic selection write failure")
+	s := supervisor{path: path, phase: "committing", applied: intent.Serial, intent: intent, committing: result,
+		active: staged{path: candidate, release: "new", before: selection{Current: "old"}},
+	}
+	now := time.Now()
+	for step := range 3 {
+		s.tick(now.Add(time.Duration(step)*time.Second), intent)
+		if s.phase != "failed" || s.result != "selection_commit_failed" || s.active.path != "" || s.staging != nil {
+			t.Fatalf("failed commit did not stay terminal: %s %s %q", s.phase, s.result, s.active.path)
+		}
+	}
+	if _, err := os.Stat(candidate); !os.IsNotExist(err) {
+		t.Fatalf("failed candidate was not removed: %v", err)
+	}
+	var persisted selection
+	if err := readLocal(selectionPath, &persisted); err != nil || persisted != want {
+		t.Fatalf("persistent selection changed: %+v %v", persisted, err)
 	}
 }
 

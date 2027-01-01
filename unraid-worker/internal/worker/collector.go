@@ -29,7 +29,8 @@ func collectorConfig(input io.Reader) (observerConfig, error) {
 	return config, err
 }
 
-// CollectReady reports startup after acquiring the lock and publishing pending.
+// CollectReady reports process startup after acquiring the lock and publishing pending.
+// Observation readiness is determined separately from the published snapshot.
 func CollectReady(ctx context.Context, input io.Reader, path string, gid int, refresh time.Duration, ready func()) error {
 	store, err := runtimeSnapshotStore(path, gid, true)
 	if err != nil {
