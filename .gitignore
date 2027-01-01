@@ -58,3 +58,7 @@ config/production/
 *.production.*
 *server-config.*
 servers.local.*
+
+# Private storage deployment profiles
+storage-private/
+observer.json

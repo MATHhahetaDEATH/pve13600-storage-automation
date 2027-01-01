@@ -151,7 +151,7 @@ class StoragePlanner:
         }
 
 
-def simulation_planner() -> StoragePlanner:
+def simulation_storage() -> tuple[tuple[StorageTarget, ...], MockStorageBackend]:
     targets = (
         StorageTarget("array", "Default downloads, general media and user data", "mock-array"),
         StorageTarget("cache", "Fast staging for general data", "mock-cache"),
@@ -162,4 +162,9 @@ def simulation_planner() -> StoragePlanner:
         "cache": StorageStatus(True, True, "mock-cache", True, False, 1_000 * GIB, 400 * GIB),
         "active": StorageStatus(True, True, "mock-active", False, False, 8_000 * GIB, 3_000 * GIB),
     }
-    return StoragePlanner(targets, MockStorageBackend(observations))
+    return targets, MockStorageBackend(observations)
+
+
+def simulation_planner() -> StoragePlanner:
+    targets, backend = simulation_storage()
+    return StoragePlanner(targets, backend)

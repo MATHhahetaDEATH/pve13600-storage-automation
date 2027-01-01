@@ -34,7 +34,8 @@ class WorkerClientTest(unittest.TestCase):
                                        client_cert="mock-client-cert", client_key="mock-client-key",
                                        timeout=0.5)
         make_context.assert_called_once_with(ssl.Purpose.SERVER_AUTH, cafile="mock-server-ca")
-        load.assert_called_once_with("mock-client-cert", "mock-client-key")
+        self.assertEqual(load.call_args.args, ("mock-client-cert", "mock-client-key"))
+        self.assertEqual(load.call_args.kwargs["password"](), b"")
         self.connection_factory = self.enterContext(patch("http.client.HTTPSConnection"))
         self.connection = self.connection_factory.return_value
         self.connection.sock = Mock()

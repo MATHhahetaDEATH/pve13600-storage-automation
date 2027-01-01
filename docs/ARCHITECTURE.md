@@ -61,3 +61,7 @@ mock 不读写生产存储，不访问网络，无实际执行或 shell 接口�
 ## Unraid 只读诊断阶段
 
 Worker 的 LinuxObserver 通过显式 `-observe-once` 或 `-mode observation` 加私有配置启用。它核对指定阵列槽位和真实挂载，在已确认的挂载上读取文件系统统计。独立 Cache 和 Active 各自观测。Array 合计仅包含配置中的数据盘。真实观测使用 `mode: "observation"`。HTTPS 默认模拟。显式真实服务通过单一后台采集器发布有时效的只读快照，并要求 CA 验证和客户端证书指纹授权。FPK 默认页面和生命周期继续使用模拟后端。独立使用 WorkerStorageBackend 时，从已验证的新鲜快照完成一次规划，故障时按未知阻断。私有配置和连接生产环境前的核实项见 [Storage Worker 协议](STORAGE-PROTOCOL.md)。
+
+## 部署准备与 FPK 隔离
+
+FPK 以私有部署配置构造模拟或真实适配器。真实模式仅通过专用包用户的诊断 CLI 显式选择，网页不加载私有配置。配置格式、网关授权的实机验证步骤及 Unraid 持久化部署草案见 [Storage Worker 部署准备](STORAGE-DEPLOYMENT.md)。

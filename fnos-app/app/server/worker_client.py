@@ -112,7 +112,7 @@ class WorkerClient:
         context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=server_ca)
         context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.hostname_checks_common_name = False
-        context.load_cert_chain(client_cert, client_key)
+        context.load_cert_chain(client_cert, client_key, password=lambda: b"")
         self._context = context
         self._host = host
         self._port = port
