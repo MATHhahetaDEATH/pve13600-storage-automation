@@ -64,4 +64,4 @@ Worker 的 LinuxObserver 通过显式 `-observe-once` 或本地特权 `-mode col
 
 ## 部署准备与 FPK 隔离
 
-FPK 以私有部署配置构造模拟或真实适配器。真实模式仅通过专用包用户的诊断 CLI 显式选择，网页不加载私有配置。配置格式、网关授权的实机验证步骤及 Unraid 持久化部署草案见 [Storage Worker 部署准备](STORAGE-DEPLOYMENT.md)。
+FPK 以私有部署配置构造模拟或真实适配器。真实模式仅通过专用包用户的诊断 CLI 显式选择，网页不加载私有配置。Unraid 的本机监督器从独立 Cache 目录核验并暂存部署材料，在 `/run` 启动两个 Worker。阵列事件通过 `/run` 提交启停请求。升级先核验候选版本，启动两个进程并取得就绪信号后再提交持久版本选择。配置、操作方法和实机验收步骤见 [Storage Worker 部署说明](STORAGE-DEPLOYMENT.md)。

@@ -12,6 +12,25 @@ import (
 
 // Collect runs in the local publisher process. It never starts HTTPS.
 func Collect(ctx context.Context, input io.Reader, path string, gid int, refresh time.Duration) error {
+	return CollectReady(ctx, input, path, gid, refresh, nil)
+}
+
+// CheckCollectorConfig validates the private configuration without reading storage.
+func CheckCollectorConfig(input io.Reader) error {
+	_, err := collectorConfig(input)
+	return err
+}
+
+func collectorConfig(input io.Reader) (observerConfig, error) {
+	config, err := readObserverConfig(input)
+	if err == nil && (len(config.Targets) == 0 || config.AllowedClientFingerprints != nil) {
+		err = errors.New("collector configuration requires targets and must omit TLS authorization")
+	}
+	return config, err
+}
+
+// CollectReady reports startup after acquiring the lock and publishing pending.
+func CollectReady(ctx context.Context, input io.Reader, path string, gid int, refresh time.Duration, ready func()) error {
 	store, err := runtimeSnapshotStore(path, gid, true)
 	if err != nil {
 		return err
@@ -19,18 +38,15 @@ func Collect(ctx context.Context, input io.Reader, path string, gid int, refresh
 	if refresh <= 0 {
 		return errors.New("refresh interval must be positive")
 	}
-	config, err := readObserverConfig(input)
+	config, err := collectorConfig(input)
 	if err != nil {
 		return err
-	}
-	if len(config.Targets) == 0 || config.AllowedClientFingerprints != nil {
-		return errors.New("collector configuration requires targets and must omit TLS authorization")
 	}
 	observer, err := systemObserver(config)
 	if err != nil {
 		return err
 	}
-	return collect(ctx, store, observer, refresh)
+	return collectWithReady(ctx, store, observer, refresh, ready)
 }
 
 func (store snapshotStore) lockCollector() (*os.File, error) {
@@ -55,6 +71,10 @@ func (store snapshotStore) lockCollector() (*os.File, error) {
 }
 
 func collect(ctx context.Context, store snapshotStore, observer Observer, refresh time.Duration) error {
+	return collectWithReady(ctx, store, observer, refresh, nil)
+}
+
+func collectWithReady(ctx context.Context, store snapshotStore, observer Observer, refresh time.Duration, ready func()) error {
 	lock, err := store.lockCollector()
 	if err != nil {
 		return err
@@ -76,6 +96,9 @@ func collect(ctx context.Context, store snapshotStore, observer Observer, refres
 	}
 	if err := publish(newRecord("pending")); err != nil {
 		return err
+	}
+	if ready != nil {
+		ready()
 	}
 	for ctx.Err() == nil {
 		record := newRecord("failed")

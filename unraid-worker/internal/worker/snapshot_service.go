@@ -58,17 +58,27 @@ func NewObservationService(input io.Reader, path string, gid int, maxAge time.Du
 	if err != nil {
 		return nil, err
 	}
+	allowed, err := readAuthorization(input)
+	if err != nil {
+		return nil, err
+	}
+	return &ObservationService{store: store, allowed: allowed, maxAge: maxAge}, nil
+}
+
+// CheckAuthorization validates the HTTPS authorization configuration offline.
+func CheckAuthorization(input io.Reader) error {
+	_, err := readAuthorization(input)
+	return err
+}
+
+func readAuthorization(input io.Reader) (fingerprints, error) {
 	var config struct {
 		AllowedClientFingerprints []string `json:"allowed_client_fingerprints"`
 	}
 	if err := decodeBounded(input, maxConfigBytes, &config); err != nil {
 		return nil, errors.New("invalid observation TLS configuration")
 	}
-	allowed, err := parseFingerprints(config.AllowedClientFingerprints)
-	if err != nil {
-		return nil, err
-	}
-	return &ObservationService{store: store, allowed: allowed, maxAge: maxAge}, nil
+	return parseFingerprints(config.AllowedClientFingerprints)
 }
 
 func (service *ObservationService) Serve(ctx context.Context, listener net.Listener, certificate tls.Certificate,

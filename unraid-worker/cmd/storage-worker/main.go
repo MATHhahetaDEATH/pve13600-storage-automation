@@ -35,6 +35,8 @@ func run() error {
 	snapshotGID := flag.Int("snapshot-gid", -1, "numeric group with read-only snapshot access")
 	refresh := flag.Duration("refresh-interval", 60*time.Second, "collector wait after each completed observation")
 	maxAge := flag.Duration("max-observation-age", 120*time.Second, "maximum age served by observation HTTPS")
+	managed := flag.Bool("managed", false, "internal supervisor startup notification and inherited lease")
+	check := flag.Bool("check-config", false, "validate configuration and TLS material without starting")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		return errors.New("positional arguments are unsupported")
@@ -48,7 +50,7 @@ func run() error {
 		explicit["client-ca"] || explicit["tls-config"]
 	snapshot := explicit["snapshot-dir"] || explicit["snapshot-gid"]
 	if *once {
-		if *config == "" || https || snapshot || explicit["mode"] ||
+		if *config == "" || https || snapshot || explicit["mode"] || *managed || *check ||
 			explicit["refresh-interval"] || explicit["max-observation-age"] {
 			return errors.New("use -observe-once with -config only")
 		}
@@ -59,6 +61,29 @@ func run() error {
 		defer file.Close()
 		return worker.ObserveOnce(ctx, file, os.Stdout)
 	}
+	var ready func()
+	if *managed {
+		if *check || (*mode != "collector" && *mode != "observation") {
+			return errors.New("invalid managed mode")
+		}
+		// FD 4 is the inherited supervisor flock. Keep it until this process
+		// exits, but do not pass either descriptor to observation helpers.
+		syscall.CloseOnExec(3)
+		syscall.CloseOnExec(4)
+		syscall.CloseOnExec(5)
+		parent := os.NewFile(5, "supervisor-lifetime")
+		go func() {
+			var b [1]byte
+			_, _ = parent.Read(b[:])
+			_ = parent.Close()
+			stop()
+		}()
+		pipe := os.NewFile(3, "supervisor-ready")
+		ready = func() {
+			_, _ = pipe.Write([]byte{1})
+			_ = pipe.Close()
+		}
+	}
 	if *mode == "collector" {
 		if *config == "" || !explicit["snapshot-gid"] || https || explicit["max-observation-age"] || os.Geteuid() != 0 {
 			return errors.New("root collector requires -config and -snapshot-gid, and accepts no HTTPS options")
@@ -68,7 +93,10 @@ func run() error {
 			return err
 		}
 		defer file.Close()
-		return worker.Collect(ctx, file, *snapshotDir, *snapshotGID, *refresh)
+		if *check {
+			return worker.CheckCollectorConfig(file)
+		}
+		return worker.CollectReady(ctx, file, *snapshotDir, *snapshotGID, *refresh, ready)
 	}
 
 	if *cert == "" || *key == "" || *clientCA == "" {
@@ -91,7 +119,11 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		service, err = worker.NewObservationService(file, *snapshotDir, *snapshotGID, *maxAge)
+		if *check {
+			err = worker.CheckAuthorization(file)
+		} else {
+			service, err = worker.NewObservationService(file, *snapshotDir, *snapshotGID, *maxAge)
+		}
 		file.Close()
 		if err != nil {
 			return err
@@ -111,11 +143,22 @@ func run() error {
 	if !roots.AppendCertsFromPEM(pem) {
 		return errors.New("client CA bundle contained no valid certificates")
 	}
+	if *check {
+		leaf, err := x509.ParseCertificate(certificate.Certificate[0])
+		now := time.Now()
+		if err != nil || now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
+			return errors.New("server certificate is not currently valid")
+		}
+		return nil
+	}
 	listener, err := net.Listen("tcp", *address)
 	if err != nil {
 		return err
 	}
 	log.Printf("storage worker listening in %s mode", *mode)
+	if ready != nil {
+		ready()
+	}
 	if service != nil {
 		return service.Serve(ctx, listener, certificate, roots)
 	}

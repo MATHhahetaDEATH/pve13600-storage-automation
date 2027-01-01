@@ -192,6 +192,23 @@ func (store snapshotStore) current(now time.Time, maxAge time.Duration) (Observa
 	}
 }
 
+// SnapshotHealth summarizes the same protected snapshot consumed by HTTPS.
+func SnapshotHealth(path string, gid int, now time.Time, maxAge time.Duration) (string, bool) {
+	store := snapshotStore{path: path, uid: 0, gid: gid}
+	report, unavailable := store.current(now, maxAge)
+	if unavailable != "" {
+		return unavailable, false
+	}
+	for _, target := range report.Targets {
+		if target.Online == nil || !*target.Online || target.Mounted == nil || !*target.Mounted ||
+			target.ReadOnly == nil || *target.ReadOnly || target.Maintenance == nil || *target.Maintenance ||
+			target.MountIdentity == nil || target.TotalBytes == nil || target.FreeBytes == nil {
+			return "fresh", false
+		}
+	}
+	return "fresh", len(report.Targets) > 0 && len(report.Diagnostics) == 0
+}
+
 func observationFailure(report ObservationReport) string {
 	if len(report.Targets) == 0 {
 		return "observation_unavailable"
