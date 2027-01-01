@@ -1,152 +1,207 @@
 package worker
 
 import (
-	"context"
-	"crypto/sha256"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/hex"
+	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
-	"net"
-	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
-	"sync"
+	"syscall"
 	"time"
 )
 
 const observationMode = "observation"
+const snapshotName = "snapshot.json"
+const maxSnapshotBytes = 64 << 10
+const snapshotVersion = 1
 
-type fingerprints map[[sha256.Size]byte]struct{}
+var observationTag = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
-func parseFingerprints(values []string) (fingerprints, error) {
-	if len(values) == 0 || len(values) > 32 {
-		return nil, errors.New("observation HTTPS requires 1 to 32 client leaf SHA-256 fingerprints")
-	}
-	result := make(fingerprints, len(values))
-	for _, value := range values {
-		raw, err := hex.DecodeString(value)
-		if err != nil || len(raw) != sha256.Size {
-			return nil, errors.New("client leaf fingerprint must contain 64 hexadecimal characters")
-		}
-		digest := [sha256.Size]byte(raw)
-		if _, exists := result[digest]; exists {
-			return nil, errors.New("duplicate client leaf fingerprint")
-		}
-		result[digest] = struct{}{}
-	}
-	return result, nil
+type snapshotRecord struct {
+	Version     int             `json:"snapshot_version"`
+	StartedAt   time.Time       `json:"started_at"`
+	State       string          `json:"state"`
+	Failure     string          `json:"failure,omitempty"`
+	Targets     []StorageStatus `json:"targets"`
+	Diagnostics []Diagnostic    `json:"diagnostics"`
 }
 
-func (allowed fingerprints) verify(connection tls.ConnectionState) error {
-	if len(connection.VerifiedChains) > 0 && len(connection.PeerCertificates) > 0 {
-		if _, ok := allowed[sha256.Sum256(connection.PeerCertificates[0].Raw)]; ok {
-			return nil
-		}
-	}
-	return errors.New("client certificate is not authorized for observation")
+type snapshotStore struct {
+	path     string
+	uid, gid int
 }
 
-// ObservationService serves immutable snapshots of completed observations.
-// Only its collector accesses the Observer.
-type ObservationService struct {
-	observer        Observer
-	allowed         fingerprints
-	refresh, maxAge time.Duration
-
-	mu      sync.RWMutex
-	report  ObservationReport
-	started time.Time
-	failed  bool
+func runtimeSnapshotStore(path string, gid int, collector bool) (snapshotStore, error) {
+	if filepath.Dir(path) != "/run" || filepath.Clean(path) != path || gid <= 0 {
+		return snapshotStore{}, errors.New("use a direct /run subdirectory and a dedicated positive snapshot GID")
+	}
+	if (os.Geteuid() == 0) != collector {
+		return snapshotStore{}, errors.New("collector requires root; observation HTTPS requires a non-root account")
+	}
+	parent, err := os.Lstat("/run")
+	if err != nil || !parent.IsDir() || owner(parent).Uid != 0 || parent.Mode().Perm()&0022 != 0 {
+		return snapshotStore{}, errors.New("unsafe /run directory")
+	}
+	store := snapshotStore{path: path, uid: 0, gid: gid}
+	if collector {
+		return store, store.checkDirectory()
+	}
+	// A missing or unsafe snapshot directory is reported as unavailable by HTTP.
+	return store, nil
 }
 
-func NewObservationService(input io.Reader, refresh, maxAge time.Duration) (*ObservationService, error) {
-	if refresh <= 0 || maxAge < refresh {
-		return nil, errors.New("observation refresh must be positive and no larger than max observation age")
-	}
-	config, err := readObserverConfig(input)
+func owner(info os.FileInfo) *syscall.Stat_t {
+	return info.Sys().(*syscall.Stat_t)
+}
+
+func (store snapshotStore) checkDirectory() error {
+	info, err := os.Lstat(store.path)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if len(config.Targets) == 0 {
-		return nil, errors.New("observation HTTPS requires at least one configured target")
+	if !info.IsDir() || info.Mode() != os.ModeDir|0750 ||
+		int(owner(info).Uid) != store.uid || int(owner(info).Gid) != store.gid {
+		return errors.New("unsafe snapshot directory")
 	}
-	allowed, err := parseFingerprints(config.AllowedClientFingerprints)
+	return nil
+}
+
+func (store snapshotStore) publish(record snapshotRecord) error {
+	if err := store.checkDirectory(); err != nil {
+		return err
+	}
+	data, err := json.Marshal(record)
+	if err != nil || len(data) > maxSnapshotBytes {
+		return errors.New("cannot encode bounded observation snapshot")
+	}
+	temp, err := os.CreateTemp(store.path, ".snapshot-")
 	if err != nil {
-		return nil, err
+		return err
 	}
-	observer, err := systemObserver(config)
+	defer os.Remove(temp.Name())
+	defer temp.Close()
+	if err := temp.Chown(store.uid, store.gid); err != nil {
+		return err
+	}
+	if _, err := temp.Write(data); err != nil {
+		return err
+	}
+	if err := temp.Chmod(0640); err != nil {
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(temp.Name(), filepath.Join(store.path, snapshotName))
+}
+
+func decodeBounded(input io.Reader, limit int64, value any) error {
+	raw, err := io.ReadAll(io.LimitReader(input, limit+1))
+	if err != nil || int64(len(raw)) > limit {
+		return errors.New("unreadable or oversized JSON")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(value); err != nil || decoder.Decode(new(any)) != io.EOF {
+		return errors.New("invalid JSON document")
+	}
+	return nil
+}
+
+func (store snapshotStore) read() (snapshotRecord, error) {
+	var record snapshotRecord
+	if err := store.checkDirectory(); err != nil {
+		return record, err
+	}
+	file, err := os.OpenFile(filepath.Join(store.path, snapshotName),
+		os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, err
+		return record, err
 	}
-	return &ObservationService{observer: observer, allowed: allowed, refresh: refresh, maxAge: maxAge}, nil
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return record, err
+	}
+	// An atomically replaced file can have zero links by the time fstat runs.
+	if info.Mode() != 0640 || int(owner(info).Uid) != store.uid ||
+		int(owner(info).Gid) != store.gid || owner(info).Nlink > 1 ||
+		info.Size() <= 0 || info.Size() > maxSnapshotBytes {
+		return record, errors.New("unsafe snapshot file")
+	}
+	if err := decodeBounded(file, maxSnapshotBytes, &record); err != nil || !record.valid() {
+		return record, errors.New("invalid observation snapshot")
+	}
+	return record, nil
 }
 
-func (service *ObservationService) Serve(ctx context.Context, listener net.Listener, certificate tls.Certificate,
-	clientCAs *x509.CertPool) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	go service.collect(ctx)
-	// HTTP shutdown never waits on a filesystem syscall in the collector.
-	return serveHTTPS(ctx, listener, certificate, clientCAs, service.handle, service.allowed.verify)
+func (record snapshotRecord) valid() bool {
+	if record.Version != snapshotVersion || record.StartedAt.IsZero() || record.StartedAt.Year() < 1 || record.StartedAt.Nanosecond() != 0 ||
+		record.Targets == nil || len(record.Targets) > 32 || record.Diagnostics == nil ||
+		len(record.Diagnostics) > 128 {
+		return false
+	}
+	switch record.State {
+	case "pending":
+		return record.Failure == "" && len(record.Targets) == 0 && len(record.Diagnostics) == 0
+	case "failed":
+		return storageID.MatchString(record.Failure) && len(record.Targets) == 0 && len(record.Diagnostics) == 0
+	case "ready":
+		if record.Failure != "" || len(record.Targets) == 0 {
+			return false
+		}
+	default:
+		return false
+	}
+	seen := make(map[string]bool)
+	for _, target := range record.Targets {
+		if !storageID.MatchString(target.StorageID) || seen[target.StorageID] ||
+			target.ObservedAt.Location() != time.UTC || !target.ObservedAt.Equal(record.StartedAt) ||
+			(target.MountIdentity != nil && !observationTag.MatchString(*target.MountIdentity)) ||
+			(target.TotalBytes != nil && *target.TotalBytes > maxBytes) ||
+			(target.FreeBytes != nil && (*target.FreeBytes > maxBytes ||
+				(target.TotalBytes != nil && *target.FreeBytes > *target.TotalBytes))) {
+			return false
+		}
+		seen[target.StorageID] = true
+	}
+	for _, diagnostic := range record.Diagnostics {
+		if !seen[diagnostic.StorageID] || !storageID.MatchString(diagnostic.Code) {
+			return false
+		}
+	}
+	return true
 }
 
-func (service *ObservationService) collect(ctx context.Context) {
-	for ctx.Err() == nil {
-		started := time.Now()
-		report := service.observer.Observe(ctx)
-		if ctx.Err() != nil {
-			return
-		}
-		service.mu.Lock()
-		service.report = report
-		service.started = started
-		service.failed = observationFailed(report)
-		service.mu.Unlock()
-
-		// Wait after each completed collection. In particular no timeout or
-		// queued tick will spawn replacement work while Observe is blocked.
-		timer := time.NewTimer(service.refresh)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-		}
+func (store snapshotStore) current(now time.Time, maxAge time.Duration) (ObservationReport, string) {
+	record, err := store.read()
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return ObservationReport{}, "observation_pending"
+	case err != nil:
+		return ObservationReport{}, "observation_invalid"
+	case now.Before(record.StartedAt) || now.Sub(record.StartedAt) > maxAge:
+		return ObservationReport{}, "observation_stale"
+	case record.State != "ready":
+		return ObservationReport{}, "observation_" + record.State
+	default:
+		return ObservationReport{Targets: record.Targets, Diagnostics: record.Diagnostics}, ""
 	}
 }
 
-func observationFailed(report ObservationReport) bool {
+func observationFailure(report ObservationReport) string {
 	if len(report.Targets) == 0 {
-		return true
+		return "observation_unavailable"
 	}
 	for _, diagnostic := range report.Diagnostics {
 		code := diagnostic.Code
 		if strings.HasSuffix(code, "_timeout") || strings.HasSuffix(code, "_failed") ||
 			code == "mount_inventory_invalid" || code == "array_status_invalid" {
-			return true
+			return code
 		}
 	}
-	return false
-}
-
-func (service *ObservationService) snapshot(now time.Time) (ObservationReport, string) {
-	service.mu.RLock()
-	defer service.mu.RUnlock()
-	switch {
-	case service.started.IsZero():
-		return ObservationReport{}, "observation_pending"
-	case service.failed:
-		return ObservationReport{}, "observation_failed"
-	case now.Before(service.started) || now.Sub(service.started) > service.maxAge:
-		return ObservationReport{}, "observation_stale"
-	default:
-		return service.report, ""
-	}
-}
-
-func (service *ObservationService) handle(w http.ResponseWriter, r *http.Request) {
-	handleRequest(w, r, observationMode, func() (ObservationReport, string) {
-		return service.snapshot(time.Now())
-	})
+	return ""
 }

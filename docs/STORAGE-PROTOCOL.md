@@ -1,6 +1,6 @@
 # Unraid Storage Worker 协议 v1
 
-Worker 独立部署，负责提供 Unraid 的存储观测。接入真实观测后，Worker 是实际存储状态的权威，fnOS FPK 负责业务决策和任务编排。HTTPS Worker 默认返回模拟观测。Linux 真实观测可通过独立的一次性诊断或显式启用的 HTTPS observation 模式调用。FPK 默认仍使用自己的 MockStorageBackend。FPK 的入口和生命周期均未接入 Worker 客户端。
+Worker 独立部署，负责提供 Unraid 的存储观测。接入真实观测后，Worker 是实际存储状态的权威，fnOS FPK 负责业务决策和任务编排。HTTPS Worker 默认返回模拟观测。Linux 真实观测可通过一次性诊断或独立的本地采集器取得，非特权 HTTPS observation 仅提供采集器发布的快照。FPK 默认仍使用自己的 MockStorageBackend。FPK 的入口和生命周期均未接入 Worker 客户端。
 
 ## HTTPS 和 mTLS
 
@@ -19,7 +19,7 @@ HTTPS 成功响应都包含 `protocol_version: "v1"` 和 `mode`，其值为 `sim
 | `GET /v1/health` | 额外返回 `status: "ok"`，表示 API 可用。各存储目标的状态由状态端点提供。 |
 | `GET /v1/storage/status` | 额外返回 `targets`，包含该模式的目标观测。模拟模式返回 `array`、`cache` 和 `active`。 |
 
-仅接受上述字面的路径和 GET，请求查询及请求体必须为空。应用错误返回 JSON `{"protocol_version":"v1","error":{"code":"invalid_request","message":"..."}}`。400 表示无效请求，404 表示未知端点，405 表示已知端点的方法不受支持，500 表示响应生成失败。observation 模式返回 503 表示初次采集尚未完成（`observation_pending`）、最近采集失败（`observation_failed`）或快照已过期（`observation_stale`）。此时不附带旧数据。TLS 校验失败、连接过载及 HTTP 解析层错误可能在应用处理前发生，由传输层或 Go 标准库直接处理。应用响应使用 `application/json` 和 `Cache-Control: no-store`。
+仅接受上述字面的路径和 GET，请求查询及请求体必须为空。应用错误返回 JSON `{"protocol_version":"v1","error":{"code":"invalid_request","message":"..."}}`。400 表示无效请求，404 表示未知端点，405 表示已知端点的方法不受支持，500 表示响应生成失败。observation 模式返回 503 表示初次采集尚未完成（`observation_pending`）、最近采集失败（`observation_failed`）、快照已过期（`observation_stale`）或快照无效（`observation_invalid`）。此时不附带旧数据。TLS 校验失败、连接过载及 HTTP 解析层错误可能在应用处理前发生，由传输层或 Go 标准库直接处理。应用响应使用 `application/json` 和 `Cache-Control: no-store`。
 
 ## 存储观测结构
 
@@ -35,21 +35,13 @@ HTTPS 成功响应都包含 `protocol_version: "v1"` 和 `mode`，其值为 `sim
 
 `observed_at` 表示采集开始时间。observation 客户端默认允许最大年龄为 120 秒，拒绝未来观测。WorkerStorageBackend 对照私有配置验证每个预期挂载身份，规划器在一次规划中只读取一个快照。过期、未来、缺失、断线、TLS 或协议错误均以未知状态阻断规划。适配器当前不保留旧缓存。未来若新增历史显示，应明确标注过期并排除规划用途。
 
-## 显式启用 HTTPS observation
+## 采集器与 HTTPS observation
 
-以下参数仅用于授权部署。本轮测试使用本机回环和模拟观测。
+`-mode collector` 仅以 root 从私有采集配置读取并使用 LinuxObserver。它不监听端口。默认每次采集完成后等待 60 秒。同一目录的内核文件锁阻止重复采集器。采集器在受控 `/run` 目录内使用原子 rename 发布带版本、采集时间、状态、目标和诊断的内部快照。初次启动先发布 pending，命令或统计失败时改为带机器可读失败原因且不含健康数据的快照。
 
-```sh
-storage-worker -mode observation -config "$private_config" \
-  -tls-cert "$server_cert" -tls-key "$server_key" -client-ca "$client_ca" \
-  -refresh-interval 60s -max-observation-age 120s
-```
+`-mode observation` 要求非 root，读取公开 HTTPS 契约所需的快照字段。TLS 配置只含 `allowed_client_fingerprints`，为 1 至 32 个不重复的 64 字符十六进制 SHA-256 指纹，基于客户端 leaf 证书 DER 编码。该模式拒绝采集配置。启动与权限见 [部署说明](STORAGE-DEPLOYMENT.md)。
 
-默认监听 `localhost:9443`。若需远程访问，由操作员显式配置 `-listen` 和网络隔离。模拟模式无需观测配置。生产配置复用一次性诊断的 `targets`，并增加 `allowed_client_fingerprints`，为 1 至 32 个不重复的 64 位十六进制 SHA-256 字符串数组，不含分隔符。指纹基于客户端 leaf 证书的 DER 编码。轮换可预先同时配置旧证书和新证书指纹，变更配置后重启。证书链、主机身份和 TLS 最低版本校验仍然启用。
-
-单一后台采集器在启动后立即采集，完成后等待 `refresh-interval` 再开始下一次。HTTP 请求只读取已完成的快照。刷新期间可读取尚未过期的上一份快照。命令超时、执行失败或清单解析失败使服务拒绝上一份快照。目标级保护状态与诊断随完成的快照返回，可持续监视只读、维护或挂载错误。
-
-某些文件系统 syscall 无法由 Go 的 context 强制中断。若采集阻塞，不会发起替代任务。快照在达到 `max-observation-age` 后被拒绝。退出时取消采集并关闭 HTTPS，HTTP 不等待阻塞的内核调用。需要运维监控长期无新鲜观测的情况。
+服务只读取固定文件，检查目录、文件类型、属主、组、模式和链接，以及至多 64 KiB 的快照内容。root 是本地信任边界。默认最大快照年龄为 120 秒，缺失、损坏、失败或过期均返回 503。内核统计阻塞时不会创建替代采集，HTTPS 仍可独立退出。HTTPS v1 响应与 Python 客户端契约保持兼容。
 
 ## 本地测试与构建
 

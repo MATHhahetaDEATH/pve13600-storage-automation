@@ -3,8 +3,8 @@
 set -eu
 umask 077
 
-if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
-    printf '%s\n' 'Usage: run-observation.sh ABS_RELEASE_DIR ABS_PRIVATE_DIR [LISTEN]' >&2
+if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
+    printf '%s\n' 'Usage: run-observation.sh ABS_RELEASE_DIR ABS_TLS_DIR SNAPSHOT_GID [LISTEN]' >&2
     exit 2
 fi
 if [ "$(id -u)" -eq 0 ]; then
@@ -13,7 +13,11 @@ if [ "$(id -u)" -eq 0 ]; then
 fi
 release_dir=$1
 private_dir=$2
-listen=${3-localhost:9443}
+snapshot_gid=$3
+listen=${4-localhost:9443}
+case "$snapshot_gid" in
+    ''|0|0*|*[!0-9]*) printf '%s\n' 'A positive numeric snapshot GID is required.' >&2; exit 2 ;;
+esac
 for directory in "$release_dir" "$private_dir"; do
     case "$directory" in
         /*) ;;
@@ -30,7 +34,7 @@ if [ ! -f "$binary" ] || [ -L "$binary" ] || [ ! -x "$binary" ]; then
     printf '%s\n' 'Worker binary is unavailable.' >&2
     exit 2
 fi
-for name in observer.json server.pem server.key client-ca.pem; do
+for name in authorization.json server.pem server.key client-ca.pem; do
     file=$private_dir/$name
     if [ ! -f "$file" ] || [ -L "$file" ] || [ ! -r "$file" ]; then
         printf '%s\n' 'Private Worker configuration or TLS material is unavailable.' >&2
@@ -43,5 +47,5 @@ if [ -z "$listen" ]; then
 fi
 
 exec "$binary" -mode observation -listen "$listen" \
-    -config "$private_dir/observer.json" -tls-cert "$private_dir/server.pem" \
+    -snapshot-gid "$snapshot_gid" -tls-config "$private_dir/authorization.json" -tls-cert "$private_dir/server.pem" \
     -tls-key "$private_dir/server.key" -client-ca "$private_dir/client-ca.pem"

@@ -56,27 +56,43 @@ python3.11 "$TRIM_APPDEST/server/storage_diagnose.py" --mode observation
 1. 分别用未登录、普通用户和管理员会话验证访问结果。普通用户直接访问 URL 时也应被业务层拒绝。
 2. 用普通会话发送伪造管理员值、大小写变体和重复头，确认后端仅得到规范化的网关身份或直接拒绝。
 3. 从其他本机账户直连测试 Socket，确认文件权限和对端校验均能拒绝。记录网关 UID/GID 是否独有，并在重启、升级、网关进程重启后复测。
-4. 检查诊断与 FPK 升级。用占位配置替换包资源，核对 `TRIM_PKGETC` 的内容、属主和权限。缺失、无效、mTLS 拒绝、Worker 离线时，explicit observation CLI 应以非零退出，网页仍保持模拟。
+4. 检查诊断与 FPK 升级。用占位配置替换包资源，核对 `TRIM_PKGETC` 的内容、属主和权限。缺失、无效、mTLS 拒绝、Worker 离线时，显式 observation CLI 应以非零退出，网页仍保持模拟。
 
-## Unraid 持久化布局与最小权限
+## Unraid 两进程部署草案
 
-使用由管理员选择、独立于被观测目标启停的私有持久 Unix 文件系统。先核对其挂载身份再读启动配置或打开日志，避免未挂载时写入底层目录。只读 F2FS 目标不承担部署或日志存储。
+Unraid 7.4.1 的实机权限测试显示，普通账户能执行 `mdcmd status`，但在现有权限下无法获取 Array XFS UUID，也无法打开独立 F2FS 根目录。由 root 管理的独立采集器保留既有只读 LinuxObserver。HTTPS 以专用非 root 账户运行，它只需要读取 TLS 配置、证书和快照。它不持有采集配置或底层磁盘权限。不修改 ACL、设备权限或磁盘组成员。
 
-| 逻辑位置 | 约束 |
+| 位置 | 使用者与权限 |
 | --- | --- |
-| `releases/<release>/storage-worker` | 经核验的 Linux amd64 静态二进制，版本目录由管理员拥有并可供服务账户执行，服务不可改写 |
-| `private/current/` | `observer.json`、`server.pem`、`server.key`、`client-ca.pem`。由管理员维护，专用账户和组只读，建议目录 `0750`、文件 `0640`，有独立备份与轮换流程 |
-| 运行期凭据与日志 | 监督器持有单实例及进程句柄，日志通过 stdout/stderr 收集，限制访问和保留周期，禁止将诊断或日志发布到仓库 |
-| 启动引导 | 经批准后才在 Unraid 的 `config/go` 加入无凭据的引导。若引导文件在启动设备上，按官方说明暂存到可执行位置后再运行。不把密钥、日志或活跃配置存到启动设备 |
+| `releases/<release>/storage-worker` | 管理员核验和管理的静态二进制，服务账户可执行，两个进程各自运行 |
+| `collector-private/observer.json` | 目标、槽位、挂载点和 UUID，root 所有，文件 `0600` 或 `0400`，目录仅 root 可进入 |
+| `tls-private/` | `authorization.json`、`server.pem`、`server.key`、`client-ca.pem`。管理员维护，服务账户仅可读。授权 JSON 只含客户端 leaf 指纹数组 |
+| `/run/pvestorage-observer/` | 管理员创建，`root:专用服务组`、`0750`。采集器原子发布 `snapshot.json`，`root:专用服务组`、`0640`。采集锁仅 root 可用 |
+| 日志和启动引导 | 两个进程各自输出到受限监督器日志。持久引导不含私钥、UUID 或私有配置，不把日志写到启动设备 |
 
-[Unraid 启动设备权限](https://docs.unraid.net/unraid-os/system-administration/secure-your-server/secure-your-boot-drive/) · [Unraid 启动流程](https://docs.unraid.net/unraid-os/troubleshooting/common-issues/boot-and-startup-failures/)
+持久材料放在有 Unix 权限的私有部署卷。引导先核对卷身份再打开配置和日志，避免未挂载时访问底层目录。F2FS 观测目标保持原只读权限。获批后可用 Unraid 的 `config/go` 接入本机监督器，开机时仅复制或引用已核验的引导。实际持久引导需另行审批。[Unraid 启动设备权限](https://docs.unraid.net/unraid-os/system-administration/secure-your-server/secure-your-boot-drive/) · [Unraid 启动流程](https://docs.unraid.net/unraid-os/troubleshooting/common-issues/boot-and-startup-failures/)
 
-专用非 root 服务账户起步需要读取其私有配置及证书，执行固定的 `mdcmd status`、`findmnt`，读取挂载和进程 fdinfo，并对指定挂载目录执行只读打开和 `fstatfs`。TLS 使用非特权端口。Unraid 7.4.1 实机结果未涵盖非 root 权限矩阵。尤其要测 `mdcmd status` 是否受限，以及 `findmnt` 在缺少原始设备读取权限时能否交付 UUID。以合成数据逐项验证，权限不够时停留在未就绪或未知状态。若必须增加权限，先设计只返回定型只读观测的受限机制及单独审查，避免整个 Worker 提权或授予广泛的磁盘访问。
+### 启动
 
-### 启停、故障和轮换草案
+1. 管理员创建专用非 root 用户及专用组，预置 `/run/pvestorage-observer` 的属主、组及模式。生产快照目录必须是 `/run` 的直接子目录；若使用别名，两进程都需显式给出相同的 `-snapshot-dir`。
+2. 以 root 通过监督器前台启动本地采集进程。它只接受采集配置和运行目录参数。去掉旧合并配置中的 `allowed_client_fingerprints`。
+3. 以专用账户通过另一监督项启动 HTTPS。默认仅监听 `localhost:9443`。合成测试覆盖的启动脚本会传入以下 TLS 专用参数，不传采集配置。远程绑定及防火墙规则另行批准。
 
-1. **启动**。管理员核对部署卷、版本摘要、私有目录权限和证书链，再由经过批准的单实例监督器以专用账户前台运行 `unraid-worker/deploy/run-observation.sh "$release_dir" "$private_dir"`。默认只监听 `localhost:9443`。此草案仅检查入口和材料可用性并 `exec` Worker。远程监听及防火墙范围需独立批准。
-2. **停止与异常恢复**。监督器向其持有的进程发送 SIGTERM，等待 HTTP 退出并回收进程。异常退出采用有上限的退避和告警。遇内核阻塞，禁止在原进程尚存时反复启动替代实例。将 mTLS 状态端点的新鲜快照作为可用条件。进程仍在运行但快照过期应告警。
-3. **升级与回滚**。管理员离线暂存新版本，核对摘要并保留旧版本。先停止旧进程，再切换监督器的 release 路径，启动并核对 mTLS 和完整观测。若失败，停止新进程并恢复上一组 release 和相容的私有配置。配置与证书均不随二进制覆盖。
-4. **轮换**。新证书先在隔离环境校验 SAN、链和用途。客户端轮换可暂时同时授权新旧 leaf 指纹，换完后撤销旧指纹并重启。服务端换 CA 时先让客户端信任经过审核的过渡信任根，再切换服务端证书。切换后重新验证旧证书及未授权客户端被拒。
-5. **持久化**。架构师批准后再选择本机监督器及启动钩子。验证冷启动、部署卷缺失、阵列启停、绑定冲突、失败退避与回滚。引导只有在明确启用且部署目录身份正确时才启动，不能因为本次推送而自动生效。
+```sh
+# 管理员批准并预置目录后，由 root 监督项执行
+storage-worker -mode collector -config "$collector_config" \
+  -snapshot-gid "$service_gid" -refresh-interval 60s
+
+# 由非 root 监督项执行
+storage-worker -mode observation -tls-config "$tls_config" \
+  -snapshot-gid "$service_gid" -max-observation-age 120s \
+  -tls-cert "$server_cert" -tls-key "$server_key" -client-ca "$client_ca"
+```
+
+### 停止、恢复、升级与回滚
+
+- 监督器向确定的进程发送 SIGTERM 并回收。HTTPS 可与采集器独立退出或重启。单独停止采集器后，现有快照仅在有效期内可读；启动新采集器会先覆盖为 pending。
+- 单一采集器持有内核文件锁。进程仍挂在内核调用时不得启动替代实例。异常退出采用有限退避和告警。若磁盘效应使采集失败，发布不含健康数据的失败记录。发布失败时尝试撤下旧快照；目录不可用时 HTTPS 按无效或缺失处理，否则快照仍受有效期限制。
+- 升级前分别停止两项服务，核验二进制版本和私有配置，按对应版本同时切换两项入口。回滚时恢复一组兼容的二进制和配置，不继承新格式的快照。不要通过放宽快照权限来恢复可用性。
+- 客户端证书轮换只修改 TLS 私有授权文件，可在过渡期同时授权新旧 leaf 指纹。重新启动 HTTPS 后验证撤销旧指纹。采集器不需要接触证书。
+- 首次实机验收需核对服务账户无法读取采集配置、无法写入或替换快照、无权访问受保护的挂载点；随后验证冷启动、采集器退出或阻塞、新鲜度、滚动恢复及证书轮换。这些步骤尚未在生产设备执行。

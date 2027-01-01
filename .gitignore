@@ -62,3 +62,6 @@ servers.local.*
 # Private storage deployment profiles
 storage-private/
 observer.json
+authorization.json
+snapshot.json
+collector.lock

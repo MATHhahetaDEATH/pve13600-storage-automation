@@ -26,23 +26,30 @@ func run() error {
 	address := flag.String("listen", "localhost:9443", "HTTPS listen address")
 	cert := flag.String("tls-cert", "", "PEM server certificate chain")
 	key := flag.String("tls-key", "", "PEM server private key")
-	once := flag.Bool("observe-once", false, "print one read-only Linux observation and exit")
-	config := flag.String("config", "", "private observer JSON configuration")
-	mode := flag.String("mode", "simulation", "HTTPS service mode (simulation or observation)")
-	refresh := flag.Duration("refresh-interval", 60*time.Second, "wait between completed observation and next collection")
-	maxAge := flag.Duration("max-observation-age", 120*time.Second, "maximum age of an observation snapshot")
 	clientCA := flag.String("client-ca", "", "PEM CA bundle for authorized clients")
+	tlsConfig := flag.String("tls-config", "", "private TLS authorization JSON")
+	once := flag.Bool("observe-once", false, "print one read-only Linux observation and exit")
+	config := flag.String("config", "", "private collector JSON configuration")
+	mode := flag.String("mode", "simulation", "simulation, observation HTTPS, or local collector")
+	snapshotDir := flag.String("snapshot-dir", "/run/pvestorage-observer", "protected snapshot directory")
+	snapshotGID := flag.Int("snapshot-gid", -1, "numeric group with read-only snapshot access")
+	refresh := flag.Duration("refresh-interval", 60*time.Second, "collector wait after each completed observation")
+	maxAge := flag.Duration("max-observation-age", 120*time.Second, "maximum age served by observation HTTPS")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		return errors.New("positional arguments are unsupported")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
 	explicit := make(map[string]bool)
 	flag.Visit(func(value *flag.Flag) { explicit[value.Name] = true })
-	observationOptions := explicit["refresh-interval"] || explicit["max-observation-age"]
+	https := explicit["listen"] || explicit["tls-cert"] || explicit["tls-key"] ||
+		explicit["client-ca"] || explicit["tls-config"]
+	snapshot := explicit["snapshot-dir"] || explicit["snapshot-gid"]
 	if *once {
-		if *config == "" || explicit["listen"] || explicit["mode"] || observationOptions || explicit["tls-cert"] || explicit["tls-key"] || explicit["client-ca"] {
+		if *config == "" || https || snapshot || explicit["mode"] ||
+			explicit["refresh-interval"] || explicit["max-observation-age"] {
 			return errors.New("use -observe-once with -config only")
 		}
 		file, err := os.Open(*config)
@@ -52,30 +59,45 @@ func run() error {
 		defer file.Close()
 		return worker.ObserveOnce(ctx, file, os.Stdout)
 	}
+	if *mode == "collector" {
+		if *config == "" || !explicit["snapshot-gid"] || https || explicit["max-observation-age"] || os.Geteuid() != 0 {
+			return errors.New("root collector requires -config and -snapshot-gid, and accepts no HTTPS options")
+		}
+		file, err := openCollectorConfig(*config)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		return worker.Collect(ctx, file, *snapshotDir, *snapshotGID, *refresh)
+	}
+
 	if *cert == "" || *key == "" || *clientCA == "" {
 		return errors.New("HTTPS requires -tls-cert, -tls-key and -client-ca")
+	}
+	if explicit["config"] || explicit["refresh-interval"] {
+		return errors.New("HTTPS never accepts collector configuration or refresh options")
 	}
 	var service *worker.ObservationService
 	switch *mode {
 	case "simulation":
-		if explicit["config"] || observationOptions {
-			return errors.New("observer configuration and intervals require -mode observation")
+		if snapshot || explicit["tls-config"] || explicit["max-observation-age"] {
+			return errors.New("snapshot options require -mode observation")
 		}
 	case "observation":
-		if *config == "" {
-			return errors.New("observation HTTPS requires a private -config")
+		if *tlsConfig == "" || !explicit["snapshot-gid"] || os.Geteuid() == 0 {
+			return errors.New("non-root observation HTTPS requires -tls-config and -snapshot-gid")
 		}
-		file, err := os.Open(*config)
+		file, err := openConfig(*tlsConfig, 0640)
 		if err != nil {
 			return err
 		}
-		service, err = worker.NewObservationService(file, *refresh, *maxAge)
+		service, err = worker.NewObservationService(file, *snapshotDir, *snapshotGID, *maxAge)
 		file.Close()
 		if err != nil {
 			return err
 		}
 	default:
-		return errors.New("unknown HTTPS mode")
+		return errors.New("unknown mode")
 	}
 	certificate, err := tls.LoadX509KeyPair(*cert, *key)
 	if err != nil {
@@ -98,4 +120,22 @@ func run() error {
 		return service.Serve(ctx, listener, certificate, roots)
 	}
 	return worker.Serve(ctx, listener, certificate, roots)
+}
+
+func openConfig(path string, allowed os.FileMode) (*os.File, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, errors.New("private configuration unavailable")
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&^allowed != 0 ||
+		info.Sys().(*syscall.Stat_t).Uid != 0 || info.Sys().(*syscall.Stat_t).Nlink != 1 {
+		file.Close()
+		return nil, errors.New("unsafe private configuration file")
+	}
+	return file, nil
+}
+
+func openCollectorConfig(path string) (*os.File, error) {
+	return openConfig(path, 0600)
 }
