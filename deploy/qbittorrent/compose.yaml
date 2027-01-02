@@ -1,0 +1,48 @@
+services:
+  qbittorrent:
+    container_name: task003-qbittorrent
+    image: "${QBT_IMAGE:?verified official image digest required}"
+    user: "${QBT_UID:?UID required}:${QBT_GID:?GID required}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+    pull_policy: never
+    stop_grace_period: 30m
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777
+    environment:
+      HOME: /config
+      XDG_CACHE_HOME: /tmp/qbt-cache
+      QBT_WEBUI_PORT: "8080"
+      QBT_LEGAL_NOTICE: "${QBT_LEGAL_NOTICE:?operator confirmation required}"
+      QBT_EULA: ""
+      UMASK: "077"
+      QBT_GUARD_EXPECT: "${QBT_GUARD_EXPECT:?preflight observation required}"
+    ports:
+      - target: 8080
+        published: "${QBT_LOOPBACK_PORT:?loopback port required}"
+        host_ip: 127.0.0.1
+        protocol: tcp
+    entrypoint: [/sbin/tini, -g, --, /usr/bin/python3, -I, -B, /qbt-guard.py]
+    command: []
+    volumes:
+      - type: bind
+        source: "${QBT_CONFIG_DIR:?configuration directory required}"
+        target: /config
+        bind:
+          create_host_path: false
+          propagation: rprivate
+      - type: bind
+        source: "${QBT_DOWNLOAD_DIR:?authorized torrents directory required}"
+        target: /downloads/array
+        bind:
+          create_host_path: false
+          propagation: rprivate
+      - type: bind
+        source: ./guard.py
+        target: /qbt-guard.py
+        read_only: true
+        bind:
+          create_host_path: false
+          propagation: rprivate
