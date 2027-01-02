@@ -1,5 +1,5 @@
 appname=pvestorage-lab
-version=1.1.0
+version=1.2.0
 display_name=PVE Storage Lab
 desc=Simulated storage status and migration previews for PVE13600 Storage Automation.
 source=thirdparty

@@ -34,9 +34,17 @@ CMD_MAIN = REPO / "cmd" / "main"
 APP_NAME = "pvestorage-lab"
 sys.path.insert(0, str(SERVER.parent))
 import lifecycle
+import main as service
 from main import HEALTH_MAX_BYTES, Handler, UnixHTTPServer, health_check
 from socket_state import clean_recorded_socket, socket_identity, stage_identity, write_record
 
+
+def manifest_version():
+    fields = [line.partition("=") for line in (REPO / "manifest").read_text(encoding="utf-8").splitlines()]
+    versions = [value.strip() for key, sep, value in fields if sep and key.strip() == "version"]
+    if len(versions) != 1 or not versions[0]:
+        raise ValueError("Expected exactly one nonempty manifest version")
+    return versions[0]
 
 
 def http_request(socket_path, target, method="GET", *, headers=None, body=b""):
@@ -78,6 +86,7 @@ class ServerTest(unittest.TestCase):
              "--socket", cls.socket_path, "--root", str(WWW_ROOT)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=dict(os.environ, TRIM_APPVER=manifest_version()),
         )
         cls._wait_ready()
 
@@ -123,8 +132,7 @@ class ServerTest(unittest.TestCase):
         payload = json.loads(body.decode("utf-8"))
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(payload["app"], APP_NAME)
-        self.assertEqual(payload["version"], "1.1.0")
-        self.assertIn("version=" + payload["version"], (REPO / "manifest").read_text().splitlines())
+        self.assertEqual(payload["version"], manifest_version())
 
     def test_health_does_not_leak_host_info(self):
         _, _, body = http_request(self.socket_path, "/healthz")
@@ -379,7 +387,7 @@ class LifecycleScriptTest(unittest.TestCase):
         self.env["TRIM_PKGVAR"] = str(self.pkgvar)
         self.env["TRIM_TEMP_LOGFILE"] = str(base / "last_error.log")
         self.env["TRIM_APPNAME"] = APP_NAME
-        self.env["TRIM_APPVER"] = "1.1.0"
+        self.env["TRIM_APPVER"] = manifest_version()
 
         self.addCleanup(self.tmpdir.cleanup)
         self.children = {}
@@ -393,6 +401,8 @@ class LifecycleScriptTest(unittest.TestCase):
         real_popen = subprocess.Popen
         descriptors = {}
         stack = self.enterContext(ExitStack())
+        stack.enter_context(mock.patch.dict(os.environ, {"TRIM_APPVER": self.env["TRIM_APPVER"]}))
+        stack.enter_context(mock.patch.object(service, "APP_VERSION", self.env["TRIM_APPVER"]))
 
         def spawn(*args, **kwargs):
             child = real_popen(*args, **kwargs)
@@ -673,10 +683,32 @@ class HealthLimitsTest(unittest.TestCase):
         self.assertLess(elapsed, 0.65)
 
     def test_health_rejects_oversized_body_even_with_valid_json(self):
-        body = json.dumps({"app": APP_NAME, "version": "1.1.0", "status": "ok",
+        body = json.dumps({"app": service.APP_NAME, "version": service.APP_VERSION, "status": "ok",
                            "padding": "x" * HEALTH_MAX_BYTES}).encode()
         result, _ = self._probe([b"HTTP/1.1 200 OK\r\n\r\n" + body], 0, 2)
         self.assertFalse(result)
+
+    def test_health_accepts_matching_version(self):
+        body = json.dumps({"app": service.APP_NAME, "version": service.APP_VERSION, "status": "ok"}).encode()
+        result, _ = self._probe([b"HTTP/1.1 200 OK\r\n\r\n" + body], 0, 2)
+        self.assertTrue(result)
+
+    def test_health_rejects_mismatched_version(self):
+        body = json.dumps({"app": service.APP_NAME, "version": service.APP_VERSION + "-stale", "status": "ok"}).encode()
+        result, _ = self._probe([b"HTTP/1.1 200 OK\r\n\r\n" + body], 0, 2)
+        self.assertFalse(result)
+
+    def test_version_comes_from_process_environment(self):
+        probe = "import main; print(main.APP_VERSION)"
+        for supplied, expected in ((None, "unknown"), ("", "unknown"), ("test-build", "test-build")):
+            with self.subTest(supplied=supplied):
+                env = dict(os.environ)
+                env.pop("TRIM_APPVER", None)
+                if supplied is not None:
+                    env["TRIM_APPVER"] = supplied
+                version = subprocess.check_output([sys.executable, "-B", "-c", probe],
+                                                  cwd=SERVER.parent, env=env, text=True, timeout=5)
+                self.assertEqual(version.strip(), expected)
 
 
 if __name__ == "__main__":

@@ -28,7 +28,7 @@ from storage import simulation_planner
 from storage_api import MAX_REQUEST_BYTES, MODE, PREVIEW_PATH, STATUS_PATH, preview_from_json
 
 APP_NAME = os.environ.get("TRIM_APPNAME", "pvestorage-lab")
-APP_VERSION = os.environ.get("TRIM_APPVER", "1.1.0")
+APP_VERSION = os.environ.get("TRIM_APPVER") or "unknown"
 GATEWAY_PREFIX = "/app/" + APP_NAME
 
 CONTENT_TYPES = {
@@ -113,7 +113,7 @@ class HeaderReader(io.BufferedReader):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "PVEStorageLab/1.1"
+    server_version = "PVEStorageLab"
     rbufsize = 0
     timeout = 3.0
     header_timeout = 5.0
