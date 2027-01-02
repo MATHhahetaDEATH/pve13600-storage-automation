@@ -136,10 +136,12 @@ def parse_mountinfo(data):
             raise Rejected("invalid_mountinfo")
         mid, parent = map(int, fields[:2])
         root, point = map(unescape, fields[3:5])
-        if mid in mounts or not canonical(root) or not canonical(point):
+        fstype = fields[sep + 1]
+        valid_root = canonical(root) or (fstype == "nsfs" and re.fullmatch(r"net:\[[1-9][0-9]{0,19}\]", root))
+        if mid in mounts or not valid_root or not canonical(point):
             raise Rejected("invalid_mountinfo")
         mounts[mid] = Mount(mid, parent, fields[2], root, point, options(fields[5]),
-                            tuple(fields[6:sep]), fields[sep + 1], unescape(fields[sep + 2]),
+                            tuple(fields[6:sep]), fstype, unescape(fields[sep + 2]),
                             options(fields[sep + 3]))
     return mounts
 

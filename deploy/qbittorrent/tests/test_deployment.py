@@ -23,6 +23,7 @@ UUID = "00000000-0000-0000-0000-000000000001"
 ROOT = "1 9 8:1 / / rw - ext4 /dev/fixture-root rw\n"
 HOST_ARRAY = "2 1 0:53 / /mnt/array rw - cifs //fixture.invalid/array\\040data rw\n"
 HOST_VOLUME = "3 1 8:2 / /mnt/local rw - ext4 /dev/fixture-volume rw\n"
+NSFS = "4 1 0:4 net:[123456789] /run/netns/fixture rw - nsfs nsfs rw\n"
 CONTAINER_ARRAY = HOST_ARRAY.replace("2 1", "22 1").replace("/ /mnt/array", "/torrents /downloads/array")
 CONTAINER_VOLUME = HOST_VOLUME.replace("3 1", "33 1").replace("/ /mnt/local", "/qbt /config")
 CONFIG = {
@@ -56,6 +57,38 @@ WEBUI_SETTINGS = {
 
 
 class MountTests(unittest.TestCase):
+    def test_nsfs_net_root_is_retained(self):
+        mount = guard.parse_mountinfo(ROOT + NSFS)[4]
+        self.assertEqual(mount, guard.Mount(4, 1, "0:4", "net:[123456789]", "/run/netns/fixture",
+                                          frozenset({"rw"}), (), "nsfs", "nsfs", frozenset({"rw"})))
+        self.assertFalse(guard.canonical(mount.root))
+        self.assertEqual(guard.exact_mount(guard.parse_mountinfo(ROOT + NSFS), mount.point), mount)
+
+    def test_multiple_nsfs_records_coexist_with_other_mounts(self):
+        second = NSFS.replace("4 1 ", "5 1 ").replace("123456789", "12345678901234567890").replace("fixture rw", "second rw")
+        other = "6 1 0:6 / /run/fixture-tmp rw - tmpfs tmpfs rw\n"
+        mounts = guard.parse_mountinfo(ROOT + HOST_ARRAY + HOST_VOLUME + NSFS + second + other)
+        self.assertEqual(set(mounts), {1, 2, 3, 4, 5, 6})
+        self.assertEqual(mounts[5].root, "net:[12345678901234567890]")
+        self.assertEqual([mounts[mid].fstype for mid in (2, 3, 4, 5, 6)],
+                         ["cifs", "ext4", "nsfs", "nsfs", "tmpfs"])
+
+    def test_non_path_root_is_exclusive_to_nsfs_net(self):
+        for fstype in ("cifs", "ext4", "unknown", "NSFS"):
+            with self.subTest(fstype=fstype), self.assertRaisesRegex(guard.Rejected, "invalid_mountinfo"):
+                guard.parse_mountinfo(ROOT + NSFS.replace(" - nsfs ", f" - {fstype} "))
+
+    def test_nsfs_invalid_roots_are_rejected(self):
+        for root in ("net:[]", "net:[0]", "net:[-1]", "net:[abc]", "net:[01]", "net:123", "net:[123",
+                     "net:123]", "net:[123]suffix", "net:[123456789012345678901]", "mnt:[123]", "/a/../b"):
+            with self.subTest(root=root), self.assertRaisesRegex(guard.Rejected, "invalid_mountinfo"):
+                guard.parse_mountinfo(ROOT + NSFS.replace("net:[123456789]", root))
+
+    def test_nsfs_requires_canonical_target(self):
+        for target in ("relative", "/run/../fixture", "/run//fixture", "/run/fixture/", "net:[123]"):
+            with self.subTest(target=target), self.assertRaisesRegex(guard.Rejected, "invalid_mountinfo"):
+                guard.parse_mountinfo(ROOT + NSFS.replace("/run/netns/fixture", target))
+
     def test_escapes(self):
         line = r"4 1 0:30 /x\040y /a\011b\012c\134d rw - cifs //fixture.invalid/x\040y rw"
         mount = guard.parse_mountinfo(ROOT + line + "\n")[4]
@@ -145,6 +178,17 @@ class HostTests(unittest.TestCase):
         expect = preflight.host_check(self.config)
         self.assertEqual(expect["download"], {**EXPECT["download"], "inode": (self.array / "torrents").stat().st_ino})
         self.assertEqual(expect["config"], {**EXPECT["config"], "inode": self.profile.stat().st_ino})
+
+    def test_unrelated_nsfs_does_not_block_host_check(self):
+        expected = preflight.host_check(self.config)
+        self.read_mounts.return_value = guard.parse_mountinfo(ROOT + self.array_line + self.volume_line + NSFS)
+        self.assertEqual(preflight.host_check(self.config), expected)
+
+    def test_nsfs_under_host_config_is_rejected(self):
+        nested = NSFS.replace("4 1 ", "4 3 ").replace("/run/netns/fixture", str(self.profile / "namespace"))
+        self.read_mounts.return_value = guard.parse_mountinfo(ROOT + self.array_line + self.volume_line + nested)
+        with self.assertRaisesRegex(guard.Rejected, "nested_mount"):
+            preflight.host_check(self.config)
 
     def test_missing_mount_with_local_directory(self):
         self.read_mounts.return_value = guard.parse_mountinfo(ROOT + self.volume_line)
@@ -263,6 +307,19 @@ class ContainerTests(unittest.TestCase):
         guard.container_check(EXPECT)
         self.assertEqual([call.args[1].mid for call in self.fd.call_args_list], [22, 33])
         self.profile.assert_called_once()
+
+    def test_nsfs_cannot_replace_stack_or_nest_protected_mounts(self):
+        for point, parent, field in ((guard.DOWNLOAD, 22, "array"), (guard.CONFIG, 33, "volume")):
+            replacement = NSFS.replace("/run/netns/fixture", point)
+            cases = (
+                ({field: replacement}, "mount_identity_mismatch"),
+                ({"extra": replacement.replace("4 1 ", f"4 {parent} ")}, "stacked_mount"),
+                ({"extra": replacement.replace("4 1 ", f"4 {parent} ").replace(point, point + "/namespace")}, "nested_mount"),
+            )
+            for changes, code in cases:
+                self.set_mounts(**changes)
+                with self.subTest(point=point, code=code), self.assertRaisesRegex(guard.Rejected, code):
+                    guard.container_check(EXPECT)
 
     def test_wrong_download_mount_identity(self):
         for before, after in ((" cifs ", " ext4 "), (" cifs ", " overlay "), (" cifs ", " tmpfs "),
