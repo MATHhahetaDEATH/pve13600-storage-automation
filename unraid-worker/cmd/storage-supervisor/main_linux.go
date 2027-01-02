@@ -70,10 +70,16 @@ func run(args []string) (int, error) {
 		return 2, errors.New("upgrade requires a release name")
 	}
 	if command == "init" || command == "serve" {
-		if err := initRuntime(runtimeDir); err != nil {
+		if err := checkRuntime(runtimeDir); err != nil {
 			return 1, err
 		}
 		if command == "init" {
+			// Bootstrap validates the staged settings before publishing files.
+			path, err := os.Executable()
+			var settings settings
+			if err != nil || readLocal(filepath.Join(filepath.Dir(path), "settings.json"), &settings) != nil || !settings.valid() {
+				return 1, errors.New("missing or invalid bootstrap settings")
+			}
 			return 0, nil
 		}
 		if err := serve(runtimeDir); err != nil {
@@ -109,24 +115,6 @@ func run(args []string) (int, error) {
 	return waitFor(runtimeDir, intent, command)
 }
 
-func initRuntime(path string) error {
-	if err := checkRootDirectory(filepath.Dir(path), 0022); err != nil {
-		return err
-	}
-	var fs syscall.Statfs_t
-	if err := syscall.Statfs(filepath.Dir(path), &fs); err != nil || fs.Type != 0x01021994 {
-		return errors.New("runtime requires tmpfs")
-	}
-	if err := os.Mkdir(path, 0711); err == nil {
-		if err := os.Chmod(path, 0711); err != nil {
-			return errors.New("cannot initialize runtime directory")
-		}
-	} else if !os.IsExist(err) {
-		return errors.New("cannot create runtime directory")
-	}
-	return checkRuntime(path)
-}
-
 func checkRootDirectory(path string, forbidden os.FileMode) error {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -146,8 +134,37 @@ func checkRuntime(path string) error {
 	if err != nil {
 		return err
 	}
-	if info.Mode() != os.ModeDir|0711 || info.Sys().(*syscall.Stat_t).Uid != 0 {
+	owner := info.Sys().(*syscall.Stat_t)
+	if info.Mode() != os.ModeDir|0711 || owner.Uid != 0 || owner.Gid != 0 {
 		return errors.New("unsafe runtime directory")
+	}
+	var fs syscall.Statfs_t
+	// Linux statfs flags ST_RDONLY, ST_NOSUID, ST_NODEV and ST_NOEXEC.
+	if err := syscall.Statfs(path, &fs); err != nil || fs.Type != 0x01021994 ||
+		fs.Flags&15 != 6 || fs.Bsize <= 0 || fs.Blocks*uint64(fs.Bsize) != 64<<20 {
+		return errors.New("runtime requires a 64 MiB executable tmpfs with nosuid and nodev")
+	}
+	guard := filepath.Join(filepath.Dir(path), ".pvestorage-worker-bootstrap")
+	if err := checkRootDirectory(guard, 0077); err != nil {
+		return errors.New("runtime mount receipt directory unavailable")
+	}
+	file, err := os.OpenFile(filepath.Join(guard, "mount-id"), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return errors.New("runtime mount receipt unavailable")
+	}
+	defer file.Close()
+	receipt, err := readMaterial(file, 32, 0600, 0, false)
+	if err != nil {
+		return errors.New("invalid runtime mount receipt")
+	}
+	dir, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	id, err := mountID(dir)
+	if err != nil || string(receipt) != fmt.Sprintf("%d\n", id) {
+		return errors.New("runtime mount does not match bootstrap receipt")
 	}
 	return nil
 }

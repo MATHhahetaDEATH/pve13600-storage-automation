@@ -182,6 +182,14 @@ func TestStagePublishesOnlyCompleteVersion(t *testing.T) {
 		t.Skipf("test requires writable tmpfs: %v", err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(path) })
+	if err := syscall.Mount("pvestorage-stage-test", path, "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV, "size=64m,mode=0711"); err != nil {
+		t.Skipf("test requires permission to mount a private tmpfs: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := syscall.Unmount(path, 0); err != nil {
+			t.Error(err)
+		}
+	})
 	var fs syscall.Statfs_t
 	if syscall.Statfs(path, &fs) != nil || fs.Type != 0x01021994 || !enoughSpace(fs.Bavail, fs.Bsize) {
 		t.Skip("test requires spare tmpfs space")
@@ -282,7 +290,7 @@ func TestColdRuntimeAndConcurrentEvents(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(parent) })
 	path := filepath.Join(parent, "runtime")
-	if err := initRuntime(path); err != nil {
+	if err := os.Mkdir(path, 0711); err != nil {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup

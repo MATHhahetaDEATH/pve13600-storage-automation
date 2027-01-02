@@ -70,9 +70,10 @@ root 监督器在 `/run` 运行，启动 root 只读采集器与专用账户 HTT
 | `collectors/<修订>/observer.json` | `root:root 0600`，采用协议文档中的采集配置，至少一个目标。 |
 | `tls/<修订>/` | `authorization.json`、`server.pem`、`server.key`、`client-ca.pem`，均为 `root:root 0600`。 |
 | `releases/<版本>.json`、`selection.json` | `root:root 0600`。版本清单组合三个独立修订，选择文件记录当前及可选上一版本。 |
-| `/run/pvestorage-worker/` | root 拥有的 `0711` 目录，控制文件和日志 `0600`，引导二进制 `0700`。 |
+| `/run/pvestorage-worker/` | 独立 64 MiB tmpfs，`exec,nosuid,nodev`，挂载根为 `root:root 0711`。引导暂存、引导二进制、控制文件和日志均位于此处。 |
+| `/run/.pvestorage-worker-bootstrap/` | 父 tmpfs 上的 `root:root 0700` 目录，保存引导锁和当前挂载 ID。 |
 | `/run/pvestorage-worker/version-*/` | `root:服务组 0710`。二进制 `0550`、TLS 文件 `0640`，采集配置 `root:root 0600`。候选材料校验完成后通过目录 rename 发布。 |
-| `/run/pvestorage-managed-snapshot/` | `root:服务组 0750`。快照 `0640`，另有 root 专用采集锁。 |
+| `/run/pvestorage-managed-snapshot/` | 直接位于原有 `/run`，`root:服务组 0750`。快照 `0640`，另有 root 专用采集锁。 |
 
 ### 安装和启用
 
@@ -127,6 +128,8 @@ root 监督器在 `/run` 运行，启动 root 只读采集器与专用账户 HTT
      || logger -t pvestorage-worker 'Worker bootstrap failed'
    ```
 
+   Unraid 的 `/run` 可以保持 `noexec`。引导在父 `/run` 上取得锁，核对目标路径未挂载且为空后挂载专用 tmpfs，再在其中暂存并执行监督器。重复引导仅复用当前开机中已登记的挂载，并核对挂载点、选项、属主、权限和可用空间。遇到符号链接、未知挂载、叠加挂载或非空旧目录会退出。引导出错时会清理本次临时文件，并尝试普通卸载本次新建的挂载。若卸载因占用失败，保留挂载供排查。现有部署升级引导脚本及监督器后，更新引导中的二进制摘要，并在下次开机应用。
+
 ### 运行、停止和故障恢复
 
 阵列的 `disks_mounted` 发布启动请求。`stopping` 和 `unmounting_disks` 发布停止请求。独立插件目录为 `/usr/local/emhttp/plugins/pvestorage-worker/event/`。事件脚本向 `/run` 提交原子请求，锁竞争的等待预算为 200 毫秒。监督器每 100 毫秒检查请求。手动停止后，同一挂载周期的重复 mounted 事件不会启动服务。若停止与重新挂载紧邻，停止序号要求先回收旧进程，再启动。
@@ -144,7 +147,7 @@ ctl=/run/pvestorage-worker/storage-supervisor
 
 每个子进程的连续监督期共允许三次异常启动或退出，前两次分别等待约 1 秒和 2 秒。超过预算停止这一对 Worker。查看 `/run/pvestorage-worker/supervisor.log`，该文件约 24 KiB 截断重用，只写入简短生命周期错误。修复后发 `stop` 再发 `start`。如监督器异常退出，Worker 的父进程管道会触发同样的退出流程。等待旧租约释放后，以 root 从 `/run` 重新运行引导或前台执行 `"$ctl" serve`。连续重启监督器会重置重试预算，避免循环调用。手动前台诊断存储时可在受控本机运行 `storage-worker -observe-once -config "$private_observer_config"`，妥善保管含挂载身份的输出。
 
-若要停止当前服务并禁止下一次开机启用，先执行 `stop`，再删除启动盘空的 `enabled` 标记。需要在当前开机周期也不响应重新挂载时，停止后移除本插件的三个事件文件。之后重新启用可按引导步骤重启。Cache 材料保留供重用。启动脚本运行时核验自身依赖项，监督器或引导设置变更安排在下一次开机生效。
+停用时先删除启动盘空的 `enabled` 标记，并移除本插件的三个事件文件，再执行 `"$ctl" stop` 并确认两子进程均已退出。安排正常重启以释放驻留监督器和专用 tmpfs。若停止超时，按上述阻塞恢复流程处理。重启后确认 `/run/pvestorage-worker` 没有挂载。Cache 材料保留供重用，重新启用可按引导步骤重启。
 
 ### 升级、回滚和证书轮换
 
