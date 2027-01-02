@@ -1,4 +1,4 @@
-# qBittorrent Docker 安全启动（Task 003A-3a）
+# qBittorrent Docker 安全部署与验收（Task 003A）
 
 本模板只将 Array 的 CIFS `torrents` 子目录绑定到 `/downloads/array`。独立的本地 ext4 配置目录绑定到 `/config`，用来持久化 qBittorrent 配置及恢复数据。WebUI 只发布到宿主机 `127.0.0.1`，默认桥接网络不发布 BT 端口。请由操作员在目标 Linux 主机执行部署和验收。
 
@@ -7,12 +7,14 @@
 1. 使用 Python 3.11、提供本地 `/var/run/docker.sock` 的 Docker Engine 和支持 `bind.create_host_path`、`pull_policy: never` 的 Compose v2。生产环境从操作员控制的可信代码目录运行，尤其是以 root 执行时。代码目录及其祖先、Compose 模板、容器绑定的 `guard.py` 和 Docker 客户端环境只允许可信操作员修改。宿主机脚本与 Docker daemon 需能看到同一组挂载源。此模板使用固定的项目和容器名 `task003-qbittorrent`。
 2. 从可信渠道核实官方镜像 `qbittorrentofficial/qbittorrent-nox:5.3.2-1` 对应目标平台的 digest，由操作员提前载入。Docker 引用语法支持 `名称:标签@digest`，本地镜像需要能按该 digest 解析。目标机启动前用 `docker --host unix:///var/run/docker.sock image inspect '<私有 JSON 中完整的 image 值>'` 确认本地可解析，单有同名标签不足以证明 digest 可用。Compose 使用 `pull_policy: never`，启动器也传入 `--pull never`。模板通过指定 UID/GID 运行，保留 `/sbin/tini -g --`，设置只读根文件系统、64 MiB `/tmp` tmpfs、`HOME=/config` 与 `XDG_CACHE_HOME=/tmp/qbt-cache`。[官方镜像源码（固定修订）](https://github.com/qbittorrent/docker-qbittorrent-nox/tree/778e476086cc8d4f8a76be611dac799f5d4f9190) · [Docker 引用解析源码](https://github.com/distribution/reference/blob/v0.6.0/normalize.go#L107-L120)
 3. 确认 CIFS 挂载点及 `torrents` 已存在。预期 CIFS 以共享根 `/` 挂到宿主机，容器中绑定的 mount root 为 `/torrents`。保留宿主机底层空目录保护。为专用 UID/GID 提供必要的 CIFS 目录权限。配置卷使用完整的本地 ext4 挂载，需有可信的 `/dev/disk/by-uuid/` 映射。宿主机路径及其祖先要由可信操作员管理，路径的目录组件不能是符号链接。
-4. 在启动前离线准备 `<配置目录>/qBittorrent/config/qBittorrent.conf`。配置目录及 `qBittorrent`、`qBittorrent/config` 归专用 UID/GID 所有且模式为 `0700`。配置文件同属主和组，须为单硬链接普通文件，接受 `0600` 或 `0700`。新配置可用以下最小内容。已有配置请先备份，再离线确认下载路径、TempPath 和 WebUI 设置。guard 要求 qBittorrent 5.3.2 的 `MigrationVersion=12`，并在 WebUI 安全键省略时采用该版本已核实的安全默认值。配置内容和权限由操作员管理。发现 `qBittorrent_new.conf` 时拒绝启动，由操作员离线检查和处理。正式运行后的配置文件模式仍待实机回读。[5.3.2 迁移源码](https://github.com/qbittorrent/qBittorrent/blob/release-5.3.2/src/app/upgrade.cpp) · [5.3.2 WebUI 默认值源码](https://github.com/qbittorrent/qBittorrent/blob/release-5.3.2/src/base/preferences.cpp)
+4. 在启动前离线准备 `<配置目录>/qBittorrent/config/qBittorrent.conf`。配置目录及 `qBittorrent`、`qBittorrent/config` 归专用 UID/GID 所有且模式为 `0700`。配置文件同属主和组，须为单硬链接普通文件，接受 `0600` 或 `0700`。新配置可用以下最小内容。已有配置请先备份，再离线确认下载路径、TempPath 和 WebUI 设置。guard 要求 qBittorrent 5.3.2 的 `MigrationVersion=12`，并在 WebUI 安全键省略时采用该版本已核实的安全默认值。配置内容和权限由操作员管理。发现 `qBittorrent_new.conf` 时拒绝启动，由操作员离线检查和处理。实机正常停止后，配置文件与种子及 fastresume 文件均观测为 `0700`；配置文件的 `0600`/`0700` 两种模式仍受支持。[5.3.2 迁移源码](https://github.com/qbittorrent/qBittorrent/blob/release-5.3.2/src/app/upgrade.cpp) · [5.3.2 WebUI 默认值源码](https://github.com/qbittorrent/qBittorrent/blob/release-5.3.2/src/base/preferences.cpp)
 
 ```ini
 [BitTorrent]
 Session\DefaultSavePath=/downloads/array
 Session\TempPathEnabled=false
+Session\DisableAutoTMMByDefault=true
+Session\Port=6881
 [Meta]
 MigrationVersion=12
 [WebUI]
@@ -35,7 +37,7 @@ UseUPnP=false
   "image": "qbittorrentofficial/qbittorrent-nox:5.3.2-1@sha256:REPLACE_WITH_VERIFIED_64_HEX_DIGEST",
   "uid": 1234,
   "gid": 1235,
-  "webui_port": 18080,
+  "webui_port": 8080,
   "legal_notice": "REPLACE_AFTER_REVIEW",
   "array": {
     "mountpoint": "/mnt/example-array",
@@ -78,6 +80,37 @@ docker --host unix:///var/run/docker.sock container rm task003-qbittorrent
 
 - mountinfo 解析兼容 Linux nsfs 的网络命名空间 root。仅对文件系统类型严格为 `nsfs` 的记录额外接受完整匹配 `net:\[[1-9][0-9]{0,19}\]` 的非路径 root，挂载目标仍须为规范化绝对路径。全部 nsfs 记录保留并参与挂载身份、堆叠及子挂载检查。[Linux v6.18 nsfs 源码](https://github.com/torvalds/linux/blob/v6.18/fs/nsfs.c)
 - 挂载身份、`rw` 标志和目录权限检查描述内核当前看到的对象。目标 SMB 服务可能已失联，权限查询也可能使用缓存。实际远端写入、网络服务可达性及响应时间须在隔离验收中单独确认。
-- `rprivate` 绑定不会自动切换到宿主机后续重新挂载的新对象。计划卸载或更换挂载前先停止服务，然后按完整手动流程重新启动。运行中 CIFS 中断、重新挂载和自动启动恢复留待后续任务。
+- `rprivate` 绑定不会自动切换到宿主机后续重新挂载的新对象。计划卸载或更换挂载前先停止服务，然后按完整手动流程重新启动。运行中 CIFS 中断及重新挂载的隔离实验结果见下文；持续监控、自动恢复尚未实现。
 - 目录描述符和容器复核能缩小路径替换窗口。Docker 按路径获取 bind 源，核验与绑定之间仍无原子交接。启动期间避免并发改动挂载、路径和应用配置。CIFS 目录 inode 需能在同一启动的宿主机与容器观测中稳定对应。
 - 实机验收需核对 Compose 插值、镜像入口、CIFS bind 的 `root` 及 inode、ext4 配置 bind 和只读容器启动。应包含隔离环境下的负向检查，例如取消 CIFS 挂载后保留同名目录、错误 source、只读挂载和无效 qBittorrent 配置。
+
+## WebUI 管理与 API 基线
+
+- 首次启动从受控本地容器日志获取临时管理员密码，登录后设置永久密码。不要把密码、Cookie 或完整配置记录到公开日志。保留本地及子网免认证禁用、CSRF/Host Header/Clickjacking 保护启用。
+- WebUI 绑定宿主机 loopback。远程管理可由操作员使用受限的 SSH 本地端口转发（仅授权用户和明确目标），无需发布 LAN 或公网 WebUI。客户端浏览器端口与容器 WebUI 端口保持一致（本模板为 8080）；SSH 不改写 HTTP Host，端口不一致已实测返回 401。不为绕过问题关闭 Host Header 或 CSRF 安全校验。SSH 配置是否由系统更新重写应独立核实。
+- 实机 qBittorrent v5.3.2，Web API 2.16.2，libtorrent 2.1.3.0。未登录的受保护 API 返回 403。登录成功为 HTTP 204、空正文并建立前缀为 `QBT_SID_` 的会话 Cookie；认证应以实际受保护 API 访问成功确认，不依赖旧版 `Ok.` 正文。登出实测 HTTP 200。[固定版本认证源码](https://github.com/qbittorrent/qBittorrent/blob/release-5.3.2/src/webui/api/authcontroller.cpp) · [Web 应用源码](https://github.com/qbittorrent/qBittorrent/blob/release-5.3.2/src/webui/webapplication.cpp)
+- 实机确认默认保存路径为 `/downloads/array`、独立临时下载路径及自动 TMM/手动模式分类路径均禁用。WebUI 管理密码不可视为只读 API 权限；未来适配器需主动限制调用范围。FPK 统一网关鉴权仍需单独验证。
+
+## Task 003A 实机验收（2027-01-02）
+
+程序部署基线：[`07ee3e78db202c2f8e722aa5fd4536085a15ae2f`](https://github.com/MATHhahetaDEATH/pve13600-storage-automation/commit/07ee3e78db202c2f8e722aa5fd4536085a15ae2f)。目标 Linux Python 3.11、Docker 28.5.2、Compose v2.40.3。官方镜像固定 tag + digest，禁止自动拉取和重启；WebUI 仅 loopback 发布，BT 入站端口尚未发布。40 项单元测试通过，含 8 项合法 nsfs root 回归测试；实机运行多个 Docker 容器时新版 Preflight 通过。以下为操作员真实实验结论，不包含生产配置或真实资源。
+
+| 验收 | 结果 |
+| --- | --- |
+| 宿主机和容器独立挂载、UID/GID、配置权限、禁止本地回退、错误 CIFS 身份/只读/缺失 bind 源、启动锁 | 通过正常及隔离负向测试 |
+| 正式客户端首启、非 root、WebUI/API 登录与安全字段回读 | 通过 |
+| 自有 4 MiB 双文件 v1 私有测试种子、独立测试 Peer（无公网 Tracker） | 双向传输均通过；Array XFS 物理落盘及各端 SHA-256 一致 |
+| 正常停止、删除旧容器、经新版 Preflight/Guard 重建 | 通过；本地 `.torrent` 与 `.fastresume`、永久认证及任务状态恢复 |
+| 累计上传/下载、会话上传与最近活动 | 累计上传/下载均保留 4 MiB、ratio=1；会话上传由 4 MiB 归零，last_activity 保留；v1 哈希有效，v2 为空 |
+
+`torrents/add` 实测返回新增任务 ID 和成功/失败/待定计数 JSON；`torrents/addPeers` 可明确连接受控 Peer。Task 003B 应根据固定版本源码与实际接口响应设计只读适配器，并使用累计上传变化（处理计数回退、重新导入及采样间隔），而非会话计数或瞬时速度作为长期活性依据。需支持 v1/v2/hybrid 标识，当前实测仅 v1。
+
+## 运行中存储中断：证据与操作边界
+
+在目标 Linux 主机中使用独立 network/mount/PID namespace、tmpfs 和仅 loopback 监听的临时 Samba 服务构造真实 CIFS 连接。实验 Samba 采用独立 `acl_tdb`，非生产 ACL；`nosharesock` 与短 `echo_interval` 用于实验。没有卸载生产 SMB 或操作生产存储。实验环境及临时 Peer 在测试后清理。
+
+- 宿主侧卸载 CIFS 时底层本地目录重新可见，但 rprivate consumer 保持原 CIFS mount ID 和设备/inode；在 Samba 在线时，后续 consumer 写入仍通过 SMB 到达后端，未写入底层本地目录。
+- 重新挂载同一共享后，宿主侧与旧 consumer 的设备身份不同；二者访问同一远端数据，但 consumer 不自动跟随新对象。
+- 停止实验 Samba 后，挂载信息仍为 `rw`，实际文件创建却返回 EHOSTDOWN；短 echo interval 下约 10 秒，此数值不是生产故障时限。恢复 Samba 后两个旧对象仍不可写，延时复测仍失败，新建独立 CIFS 连接可正常写入与 fsync。此结果不证明所有 CIFS 断线均无法自动恢复，也未涵盖网络黑洞、生产 Samba 权限及 qBittorrent 任务错误后的自动恢复。
+
+操作员恢复原则：阻止新增下载/存储变更；确认实际远端可达及受控 I/O，不凭 mountinfo 或 `rw` 判定健康；协调正常停止客户端（内核 I/O 等待可能阻塞）；按需修复宿主 CIFS，核对新旧对象身份；确认旧容器已退出后删除容器（不删绑定目录），重新执行完整 Preflight + Guard，核查恢复任务与内容完整性后才恢复业务。不要盲目使用 `docker restart`、强制卸载或无限重试。启动锁只协调启动器，不能阻止外部 Docker/挂载操作。正式环境仍采用人工启停，未实现开机编排、持续 I/O 健康监控、自动暂停/恢复、公开 BT 入站端口或 FPK 真实网页业务接入。
